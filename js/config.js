@@ -15,8 +15,28 @@
     PREVIEW_ZOOM_MAX: 200,
     DEFAULT_PREVIEW_ZOOM: 100,
     PREVIEW_ZOOM_STEP: 10,
+    PREVIEW_BASE_FONT_PX: 15,
     DEBOUNCE_DELAY_MS: 300,
+    HISTORY_LIMIT: 50,
+    HISTORY_DEBOUNCE_MS: 300,
     TOAST_DURATION_MS: 2400,
+    COPY_FEEDBACK_MS: 1800,
+    ZOOM_PULSE_MS: 350,
+    RESIZE_DEBOUNCE_MS: 100,
+    RESIZE_MIN_RATIO: 0.15,
+    RESIZE_MAX_RATIO: 0.85,
+    RESIZE_STEP_RATIO: 0.04,
+    RESIZER_FALLBACK_WIDTH_PX: 7,
+    RESIZER_FALLBACK_HEIGHT_PX: 12,
+    MOBILE_BREAKPOINT_PX: 768,
+    TABLET_BREAKPOINT_PX: 1024,
+    WHEEL_THRESHOLD: 36,
+    WHEEL_RESET_MS: 180,
+    PINCH_THRESHOLD: 20,
+    CDN_POLL_INTERVAL_MS: 25,
+    CDN_POLL_MAX_ATTEMPTS: 100,
+    THEME_STORAGE_KEY: 'suite_preview_theme',
+    PRISM_AUTOLOADER_URL: 'https://cdn.jsdelivr.net/npm/prismjs@1.29.0/components/',
     MAX_FILE_SIZE_BYTES: 5 * 1024 * 1024, // 5 MB máximo de seguridad
     ALLOWED_EXTENSIONS: ['.html', '.htm', '.md', '.markdown', '.txt']
   };
@@ -32,8 +52,8 @@
     '`': '`'
   };
 
-  /** Delimitadores de cierre para salto inteligente (overtype). */
-  const CLOSING_DELIMITERS = new Set(['>', ')', ']', '}', '"', "'", '`']);
+  /** Delimitadores de cierre derivados del mapa de auto-cierre para salto inteligente (overtype). */
+  const CLOSING_DELIMITERS = new Set(Object.values(AUTO_CLOSE_MAP));
 
   /**
    * Plantilla académica base para Moodle (HTML semántico continuo con KaTeX).
@@ -198,11 +218,31 @@ print(f"Raíz calculada: {raiz:.6f} en {iteraciones} iteraciones")
 > [!TIP]
 > Puedes exportar el diagrama Mermaid directamente a SVG o copiar su sintaxis haciendo clic en los botones de la barra superior del diagrama.`;
 
-  window.APP_CONFIG = {
+  /**
+   * Congela recursivamente objetos y arreglos de configuración para evitar mutaciones en runtime.
+   * @template T
+   * @param {T} obj
+   * @returns {T}
+   */
+  function deepFreeze(obj) {
+    if (obj === null || typeof obj !== 'object') return obj;
+    if (obj instanceof Set || obj instanceof Map) {
+      return Object.freeze(obj);
+    }
+    Object.getOwnPropertyNames(obj).forEach((prop) => {
+      const value = obj[prop];
+      if (value && typeof value === 'object') {
+        deepFreeze(value);
+      }
+    });
+    return Object.freeze(obj);
+  }
+
+  window.APP_CONFIG = deepFreeze({
     CONFIG,
     AUTO_CLOSE_MAP,
     CLOSING_DELIMITERS,
     DEFAULT_MOODLE_TEMPLATE,
     DEFAULT_MARKDOWN_TEMPLATE
-  };
+  });
 })();

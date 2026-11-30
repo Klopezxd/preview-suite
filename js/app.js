@@ -1,14 +1,76 @@
 /**
  * Controlador principal de la aplicación (Academic Preview Suite).
- * Arquitectura blindada contra excepciones, fallos de red, restricciones de almacenamiento
- * y desbordamientos de memoria.
+ * Arquitectura endurecida frente a XSS, fallos de CDN, condiciones de carrera,
+ * restricciones de almacenamiento y fugas de memoria.
  * @module app
  * @version 3.2.5
  */
 (() => {
   'use strict';
 
-  const { CONFIG, AUTO_CLOSE_MAP, CLOSING_DELIMITERS, DEFAULT_MOODLE_TEMPLATE, DEFAULT_MARKDOWN_TEMPLATE } = window.APP_CONFIG;
+  // --- 0. Carga segura de configuración global ---
+  const FALLBACK_CONFIG = {
+    VERSION: '3.2.5',
+    FONT_SIZE_MIN: 10,
+    FONT_SIZE_MAX: 26,
+    DEFAULT_FONT_SIZE: 14,
+    PREVIEW_ZOOM_MIN: 50,
+    PREVIEW_ZOOM_MAX: 200,
+    DEFAULT_PREVIEW_ZOOM: 100,
+    PREVIEW_ZOOM_STEP: 10,
+    PREVIEW_BASE_FONT_PX: 15,
+    DEBOUNCE_DELAY_MS: 300,
+    HISTORY_LIMIT: 50,
+    HISTORY_DEBOUNCE_MS: 300,
+    TOAST_DURATION_MS: 2400,
+    COPY_FEEDBACK_MS: 1800,
+    ZOOM_PULSE_MS: 350,
+    RESIZE_DEBOUNCE_MS: 100,
+    RESIZE_MIN_RATIO: 0.15,
+    RESIZE_MAX_RATIO: 0.85,
+    RESIZE_STEP_RATIO: 0.04,
+    RESIZER_FALLBACK_WIDTH_PX: 7,
+    RESIZER_FALLBACK_HEIGHT_PX: 12,
+    MOBILE_BREAKPOINT_PX: 768,
+    TABLET_BREAKPOINT_PX: 1024,
+    WHEEL_THRESHOLD: 36,
+    WHEEL_RESET_MS: 180,
+    PINCH_THRESHOLD: 20,
+    CDN_POLL_INTERVAL_MS: 25,
+    CDN_POLL_MAX_ATTEMPTS: 100,
+    THEME_STORAGE_KEY: 'suite_preview_theme',
+    PRISM_AUTOLOADER_URL: 'https://cdn.jsdelivr.net/npm/prismjs@1.29.0/components/',
+    MAX_FILE_SIZE_BYTES: 5 * 1024 * 1024,
+    ALLOWED_EXTENSIONS: ['.html', '.htm', '.md', '.markdown', '.txt']
+  };
+
+  const rawAppConfig = window.APP_CONFIG && typeof window.APP_CONFIG === 'object' ? window.APP_CONFIG : null;
+  if (!rawAppConfig) {
+    console.error('[AcademicSuite] window.APP_CONFIG no está disponible; aplicando valores de respaldo.');
+  }
+
+  const CONFIG = {
+    ...FALLBACK_CONFIG,
+    ...(rawAppConfig && rawAppConfig.CONFIG && typeof rawAppConfig.CONFIG === 'object' ? rawAppConfig.CONFIG : {})
+  };
+  const AUTO_CLOSE_MAP = (rawAppConfig && rawAppConfig.AUTO_CLOSE_MAP) || {
+    '<': '>',
+    '(': ')',
+    '[': ']',
+    '{': '}',
+    '"': '"',
+    "'": "'",
+    '`': '`'
+  };
+  const CLOSING_DELIMITERS = (rawAppConfig && rawAppConfig.CLOSING_DELIMITERS instanceof Set)
+    ? rawAppConfig.CLOSING_DELIMITERS
+    : new Set(Object.values(AUTO_CLOSE_MAP));
+  const DEFAULT_MOODLE_TEMPLATE = (rawAppConfig && typeof rawAppConfig.DEFAULT_MOODLE_TEMPLATE === 'string')
+    ? rawAppConfig.DEFAULT_MOODLE_TEMPLATE
+    : '';
+  const DEFAULT_MARKDOWN_TEMPLATE = (rawAppConfig && typeof rawAppConfig.DEFAULT_MARKDOWN_TEMPLATE === 'string')
+    ? rawAppConfig.DEFAULT_MARKDOWN_TEMPLATE
+    : '';
 
   // --- 1. Capa Segura de Almacenamiento Local (SafeStorage) ---
   const SafeStorage = {
@@ -24,8 +86,10 @@
     set: (key, value) => {
       try {
         localStorage.setItem(key, value);
+        return true;
       } catch (e) {
         console.warn('[SafeStorage] No se pudo persistir en localStorage:', e);
+        return false;
       }
     }
   };
@@ -35,32 +99,39 @@
     currentMode: 'moodle', // 'moodle' | 'markdown'
     isHubVisible: true,
     fontSize: CONFIG.DEFAULT_FONT_SIZE,
-    previewZoom: CONFIG.DEFAULT_PREVIEW_ZOOM || 100,
+    previewZoom: CONFIG.DEFAULT_PREVIEW_ZOOM,
     isPreviewFullscreen: false,
     zoomPulseTimer: null,
     previewZoomPulseTimer: null,
     isDarkMode: false,
     debounceTimer: null,
     toastTimer: null,
+    copyCodeTimer: null,
+    katexPollTimer: null,
     currentError: null,
     isResizing: false,
     isInitialized: false,
     lastLineCount: null,
     lastErrorLine: null,
-    lastFocusedElement: null,
+    activeModal: null, // { element, opener }
+    purifyHooksConfigured: false,
+    activeSanitizeContext: null,
+    mermaidRenderToken: 0,
+    lastMermaidTheme: null,
+    missingLibsAtBoot: { katex: false, prism: false, mermaid: false },
 
-    // Buffers de memoria independientes por modo
     buffers: {
       moodle: DEFAULT_MOODLE_TEMPLATE,
       markdown: DEFAULT_MARKDOWN_TEMPLATE
     },
 
-    // Pila de deshacer / rehacer independiente por modo (capacidad fija)
     history: {
       moodle: { stack: [DEFAULT_MOODLE_TEMPLATE], index: 0, recordTimer: null, isUndoing: false },
       markdown: { stack: [DEFAULT_MARKDOWN_TEMPLATE], index: 0, recordTimer: null, isUndoing: false }
     }
   };
+
+  const buttonFeedbackTimers = new WeakMap();
 
   // --- 3. Caché de Referencias del DOM ---
   let DOM = {};
@@ -69,7 +140,6 @@
     DOM = {
       // Pantalla Hub
       hubScreen: document.getElementById('hub-screen'),
-      hubBrandIcon: document.querySelector('.hub-brand-icon'),
       cardModeMoodle: document.getElementById('card-mode-moodle'),
       cardModeMarkdown: document.getElementById('card-mode-markdown'),
 
@@ -103,7 +173,6 @@
       leftPanel: document.getElementById('left-panel'),
       rightPanel: document.getElementById('right-panel'),
       resizer: document.getElementById('resizer'),
-      mobileViewNav: document.getElementById('mobile-view-nav'),
       btnViewSplit: document.getElementById('btn-view-split'),
       btnViewEditor: document.getElementById('btn-view-editor'),
       btnViewPreview: document.getElementById('btn-view-preview'),
@@ -137,10 +206,11 @@
       btnPrint: document.getElementById('btn-print'),
       btnCopyCode: document.getElementById('btn-copy-code'),
       btnUndo: document.getElementById('btn-undo'),
+      btnRedo: document.getElementById('btn-redo'),
       btnShowShortcuts: document.getElementById('btn-show-shortcuts'),
       btnCloseModal: document.getElementById('btn-close-modal'),
 
-      // Pseudobotones y popovers táctiles de escala tipográfica y zoom estilo Overleaf
+      // Controles y popovers de escala tipográfica y zoom
       btnFontReset: document.getElementById('btn-font-reset'),
       labelFontSize: document.getElementById('label-font-size'),
       editorZoomPopover: document.getElementById('editor-zoom-popover'),
@@ -163,14 +233,171 @@
     };
   }
 
-  // --- 4. Gestión del Hub y Conmutación Inteligente de Modos ---
+  // --- Utilidades generales ---
+
+  function setContainerInteractive(el, isInteractive) {
+    if (!el) return;
+    if (isInteractive) {
+      el.removeAttribute('inert');
+      el.removeAttribute('aria-hidden');
+    } else {
+      el.setAttribute('inert', '');
+      el.setAttribute('aria-hidden', 'true');
+    }
+  }
+
+  function setSvgUseHref(svgEl, iconHref) {
+    if (!svgEl) return;
+    let useEl = svgEl.querySelector('use');
+    if (!useEl) {
+      useEl = document.createElementNS('http://www.w3.org/2000/svg', 'use');
+      svgEl.appendChild(useEl);
+    }
+    useEl.setAttribute('href', iconHref);
+  }
+
+  function safeDecodeURIComponent(encoded) {
+    if (!encoded || typeof encoded !== 'string') return '';
+    try {
+      return decodeURIComponent(encoded);
+    } catch (err) {
+      console.warn('[Mermaid] Código URI malformado en data-mermaid-code:', err);
+      return '';
+    }
+  }
+
+  function extractMermaidCode(block) {
+    if (!block) return '';
+    if (block.dataset && block.dataset.mermaidCode) {
+      return safeDecodeURIComponent(block.dataset.mermaidCode);
+    }
+    const rawEl = block.querySelector('.mermaid-raw');
+    return rawEl ? rawEl.textContent : '';
+  }
+
+  function escapeHtml(str) {
+    if (!str || typeof str !== 'string') return '';
+    return str
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  }
+
+  function countTextMetrics(text) {
+    if (!text) return { totalChars: 0, totalWords: 0, totalLines: 1 };
+    const len = text.length;
+    let totalLines = 1;
+    let totalWords = 0;
+    let inWord = false;
+
+    for (let i = 0; i < len; i++) {
+      const code = text.charCodeAt(i);
+      if (code === 10) totalLines++;
+      const isWhitespace =
+        code <= 32 ||
+        code === 160 ||
+        code === 0xfeff ||
+        (code >= 0x2000 && code <= 0x200b) ||
+        code === 0x3000;
+      if (isWhitespace) {
+        inWord = false;
+      } else if (!inWord) {
+        inWord = true;
+        totalWords++;
+      }
+    }
+
+    return { totalChars: len, totalWords, totalLines };
+  }
+
+  function hasAnyOpenPopover() {
+    return Boolean(
+      (DOM.editorZoomPopover && DOM.editorZoomPopover.classList.contains('open')) ||
+      (DOM.previewZoomPopover && DOM.previewZoomPopover.classList.contains('open'))
+    );
+  }
+
+  function isWorkspaceBlocked() {
+    return state.isHubVisible || Boolean(state.activeModal);
+  }
+
+  // --- 4. Gestión del Hub, Modales y Conmutación de Modos ---
+
+  function getFocusableElements(container) {
+    if (!container) return [];
+    const selector = 'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+    return Array.from(container.querySelectorAll(selector)).filter((el) => {
+      return !el.hasAttribute('disabled') && el.getAttribute('aria-hidden') !== 'true' && el.offsetParent !== null;
+    });
+  }
+
+  function openModal(modalEl, preferredFocusEl = null) {
+    if (!modalEl) return;
+    if (state.activeModal && state.activeModal.element === modalEl) return;
+
+    closeAllZoomPopovers();
+    if (state.activeModal) {
+      closeActiveModal({ restoreFocus: false });
+    }
+
+    const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    state.activeModal = { element: modalEl, opener };
+    modalEl.classList.add('open');
+
+    setContainerInteractive(DOM.appWorkspace, false);
+    setContainerInteractive(DOM.hubScreen, false);
+
+    const focusTarget = (preferredFocusEl && !preferredFocusEl.disabled)
+      ? preferredFocusEl
+      : (getFocusableElements(modalEl)[0] || modalEl);
+
+    if (focusTarget === modalEl && !modalEl.hasAttribute('tabindex')) {
+      modalEl.setAttribute('tabindex', '-1');
+    }
+    if (focusTarget && typeof focusTarget.focus === 'function') {
+      focusTarget.focus();
+    }
+  }
+
+  function closeActiveModal({ restoreFocus = true } = {}) {
+    if (!state.activeModal) return;
+    const { element, opener } = state.activeModal;
+    state.activeModal = null;
+
+    if (element) {
+      element.classList.remove('open');
+    }
+
+    if (state.isHubVisible) {
+      setContainerInteractive(DOM.hubScreen, true);
+      setContainerInteractive(DOM.appWorkspace, false);
+    } else {
+      setContainerInteractive(DOM.hubScreen, false);
+      setContainerInteractive(DOM.appWorkspace, true);
+    }
+
+    if (restoreFocus && opener && document.contains(opener) && typeof opener.focus === 'function') {
+      opener.focus();
+    }
+  }
 
   function showHub() {
     if (state.isPreviewFullscreen) {
       togglePreviewFullscreen(false);
     }
+    closeActiveModal({ restoreFocus: false });
+    closeAllZoomPopovers();
+    clearTimeout(state.debounceTimer);
+    clearPendingHistoryTimers();
+    state.mermaidRenderToken++;
     state.isHubVisible = true;
+
     if (DOM.hubScreen) DOM.hubScreen.classList.remove('hidden');
+    setContainerInteractive(DOM.hubScreen, true);
+    setContainerInteractive(DOM.appWorkspace, false);
+
     if (window.location.hash) {
       history.replaceState(null, '', window.location.pathname + window.location.search);
     }
@@ -179,22 +406,28 @@
   function selectMode(mode) {
     if (mode !== 'moodle' && mode !== 'markdown') mode = 'moodle';
 
-    // Limpiar temporizadores pendientes para evitar condiciones de carrera
     clearTimeout(state.debounceTimer);
+    clearPendingHistoryTimers();
+    state.mermaidRenderToken++;
+
+    closeActiveModal({ restoreFocus: false });
+    closeAllZoomPopovers();
 
     state.currentMode = mode;
     state.isHubVisible = false;
     state.lastLineCount = null;
     state.lastErrorLine = null;
-    closeAllZoomPopovers();
+
     if (DOM.hubScreen) DOM.hubScreen.classList.add('hidden');
+    setContainerInteractive(DOM.hubScreen, false);
+    setContainerInteractive(DOM.appWorkspace, true);
 
     updateModeUI();
     if (DOM.editor) {
-      DOM.editor.value = state.buffers[mode] || '';
+      DOM.editor.value = state.buffers[mode] !== undefined ? state.buffers[mode] : '';
       DOM.editor.focus();
     }
-    updateLineNumbers();
+    updateLineNumbers(null);
     renderPreview();
     updateUndoButtonState();
 
@@ -204,26 +437,15 @@
   }
 
   function openModeSwitchModal() {
-    state.lastFocusedElement = document.activeElement;
-    if (DOM.modeSwitchModal) {
-      DOM.modeSwitchModal.classList.add('open');
-      if (DOM.btnOptTransform) DOM.btnOptTransform.focus();
-    }
+    openModal(DOM.modeSwitchModal, DOM.btnOptTransform);
   }
 
   function closeModeSwitchModal() {
-    if (DOM.modeSwitchModal) DOM.modeSwitchModal.classList.remove('open');
-    if (state.lastFocusedElement && typeof state.lastFocusedElement.focus === 'function') {
-      state.lastFocusedElement.focus();
-      state.lastFocusedElement = null;
+    if (state.activeModal && state.activeModal.element === DOM.modeSwitchModal) {
+      closeActiveModal();
     }
   }
 
-  /**
-   * Conmutador inteligente de modo:
-   * Si el editor no tiene contenido o tiene la plantilla sin tocar, cambia inmediatamente.
-   * Si el usuario escribió contenido real, pregunta con 2 opciones limpias: transformar o empezar en blanco.
-   */
   function handleSmartModeSwitch() {
     const isMoodle = state.currentMode === 'moodle';
     const targetMode = isMoodle ? 'markdown' : 'moodle';
@@ -231,20 +453,16 @@
     const currentCode = DOM.editor ? DOM.editor.value.trim() : '';
     const defaultTemplate = (isMoodle ? DEFAULT_MOODLE_TEMPLATE : DEFAULT_MARKDOWN_TEMPLATE).trim();
 
-    // 1. Si no hay cambios que proteger, cambiar directamente sin interrupciones
     if (!currentCode || currentCode === defaultTemplate) {
       const cleanTpl = targetMode === 'moodle' ? DEFAULT_MOODLE_TEMPLATE : DEFAULT_MARKDOWN_TEMPLATE;
-      // Preservar trabajo previo en el buffer destino si ya tenía modificaciones no vacías
-      if (!state.buffers[targetMode] || state.buffers[targetMode] === cleanTpl) {
-        state.buffers[targetMode] = cleanTpl;
-        state.history[targetMode] = { stack: [cleanTpl], index: 0, recordTimer: null, isUndoing: false };
+      if (state.buffers[targetMode] === undefined || state.buffers[targetMode] === cleanTpl) {
+        resetModeBufferAndHistory(targetMode, cleanTpl);
       }
       selectMode(targetMode);
       showToast(`Modo cambiado a ${targetName}`);
       return;
     }
 
-    // 2. Si hay trabajo real en el editor, abrir el modal inteligente
     if (DOM.modeSwitchTitle) {
       DOM.modeSwitchTitle.textContent = `Cambiar a Modo ${targetName}`;
     }
@@ -260,9 +478,6 @@
     openModeSwitchModal();
   }
 
-  /**
-   * Ejecutar la transformación de contenido y cambiar de modo.
-   */
   function executeTransform() {
     closeModeSwitchModal();
     const isMoodle = state.currentMode === 'moodle';
@@ -272,24 +487,19 @@
       const converted = (window.MarkdownEngine && typeof window.MarkdownEngine.htmlToMarkdown === 'function')
         ? window.MarkdownEngine.htmlToMarkdown(currentCode)
         : currentCode;
-      state.buffers.markdown = converted;
-      state.history.markdown = { stack: [converted], index: 0, recordTimer: null, isUndoing: false };
+      resetModeBufferAndHistory('markdown', converted);
       selectMode('markdown');
       showToast('Contenido transformado a Markdown');
     } else {
       const compiled = (window.MarkdownEngine && typeof window.MarkdownEngine.compileToMoodleHtml === 'function')
         ? window.MarkdownEngine.compileToMoodleHtml(currentCode, DOM.previewInner)
         : currentCode;
-      state.buffers.moodle = compiled;
-      state.history.moodle = { stack: [compiled], index: 0, recordTimer: null, isUndoing: false };
+      resetModeBufferAndHistory('moodle', compiled);
       selectMode('moodle');
       showToast('Contenido transformado a Moodle HTML');
     }
   }
 
-  /**
-   * Ejecutar el cambio con plantilla limpia descartando el contenido actual.
-   */
   function executeCleanSwitch() {
     closeModeSwitchModal();
     const isMoodle = state.currentMode === 'moodle';
@@ -297,22 +507,43 @@
     const targetName = isMoodle ? 'Markdown' : 'Moodle (HTML)';
     const cleanTpl = targetMode === 'moodle' ? DEFAULT_MOODLE_TEMPLATE : DEFAULT_MARKDOWN_TEMPLATE;
 
-    state.buffers[targetMode] = cleanTpl;
-    state.history[targetMode] = { stack: [cleanTpl], index: 0, recordTimer: null, isUndoing: false };
+    resetModeBufferAndHistory(targetMode, cleanTpl);
     selectMode(targetMode);
     showToast(`Modo cambiado a ${targetName} (lienzo limpio)`);
   }
 
+  function setBrandTitleText(titleText) {
+    if (!DOM.brandTitle) return;
+    const explicitLabel = DOM.brandTitle.querySelector('.brand-title-text');
+    if (explicitLabel) {
+      explicitLabel.textContent = titleText;
+      return;
+    }
+    if (!DOM.brandTitle.children || DOM.brandTitle.children.length === 0) {
+      DOM.brandTitle.textContent = titleText;
+      return;
+    }
+    const textNodes = Array.from(DOM.brandTitle.childNodes).filter(
+      (n) => n.nodeType === Node.TEXT_NODE && n.textContent.trim().length > 0
+    );
+    if (textNodes.length > 0) {
+      textNodes[textNodes.length - 1].textContent = ` ${titleText}`;
+      return;
+    }
+    const labelEl = Array.from(DOM.brandTitle.children).find((el) => el.id !== 'brand-icon');
+    if (labelEl) {
+      labelEl.textContent = titleText;
+    } else {
+      DOM.brandTitle.appendChild(document.createTextNode(` ${titleText}`));
+    }
+  }
+
   function updateModeUI() {
     const isMoodle = state.currentMode === 'moodle';
+    const titleText = isMoodle ? 'Previsualizador Moodle' : 'Previsualizador Markdown';
 
-    if (DOM.brandTitle) {
-      DOM.brandTitle.textContent = isMoodle ? 'Previsualizador Moodle' : 'Previsualizador Markdown';
-    }
-
-    if (DOM.brandIconSvg) {
-      DOM.brandIconSvg.innerHTML = `<use href="${isMoodle ? '#icon-school' : '#icon-markdown'}"></use>`;
-    }
+    setBrandTitleText(titleText);
+    setSvgUseHref(DOM.brandIconSvg, isMoodle ? '#icon-school' : '#icon-markdown');
 
     if (DOM.btnSwitchMode) {
       DOM.btnSwitchMode.title = isMoodle ? 'Cambiar a Modo Markdown' : 'Cambiar a Modo Moodle';
@@ -324,9 +555,7 @@
       DOM.switchModeLabel.textContent = isMoodle ? 'Modo Markdown' : 'Modo Moodle';
     }
 
-    if (DOM.switchModeIcon) {
-      DOM.switchModeIcon.innerHTML = `<use href="${isMoodle ? '#icon-markdown' : '#icon-school'}"></use>`;
-    }
+    setSvgUseHref(DOM.switchModeIcon, isMoodle ? '#icon-markdown' : '#icon-school');
 
     if (DOM.btnSaveFile) {
       DOM.btnSaveFile.title = isMoodle ? 'Descargar como archivo .html' : 'Descargar como archivo .md';
@@ -338,7 +567,7 @@
         : 'Escribe aquí en formato Markdown con fórmulas LaTeX ($$ ... $$, \\( ... \\))...';
     }
 
-    document.title = `${isMoodle ? 'Previsualizador Moodle' : 'Previsualizador Markdown'} | Suite`;
+    document.title = `${titleText} | Suite`;
   }
 
   // --- 5. Sistema de Historial (Undo / Redo) ---
@@ -347,46 +576,89 @@
     return state.history[state.currentMode];
   }
 
+  function clearPendingHistoryTimers() {
+    Object.values(state.history).forEach((entry) => {
+      if (entry && entry.recordTimer) {
+        clearTimeout(entry.recordTimer);
+        entry.recordTimer = null;
+      }
+    });
+  }
+
+  function resetModeBufferAndHistory(mode, initialContent) {
+    const existing = state.history[mode];
+    if (existing && existing.recordTimer) {
+      clearTimeout(existing.recordTimer);
+      existing.recordTimer = null;
+    }
+    state.buffers[mode] = initialContent;
+    state.history[mode] = {
+      stack: [initialContent],
+      index: 0,
+      recordTimer: null,
+      isUndoing: false
+    };
+  }
+
+  function pushToHistoryStack(h, content) {
+    if (!h) return;
+    if (h.index >= 0 && h.stack[h.index] === content) return;
+
+    h.stack = h.stack.slice(0, h.index + 1);
+    h.stack.push(content);
+
+    if (h.stack.length > CONFIG.HISTORY_LIMIT) {
+      h.stack.shift();
+    } else {
+      h.index++;
+    }
+  }
+
   function pushHistoryState(content, immediate = false) {
-    const h = getActiveHistory();
+    const mode = state.currentMode;
+    const h = state.history[mode];
     if (!h || h.isUndoing) return;
 
     const commit = () => {
-      if (h.index >= 0 && h.stack[h.index] === content) return;
-
-      h.stack = h.stack.slice(0, h.index + 1);
-      h.stack.push(content);
-
-      if (h.stack.length > 50) {
-        h.stack.shift();
-      } else {
-        h.index++;
+      h.recordTimer = null;
+      pushToHistoryStack(h, content);
+      if (state.currentMode === mode) {
+        updateUndoButtonState();
       }
-      updateUndoButtonState();
     };
 
+    clearTimeout(h.recordTimer);
     if (immediate) {
-      clearTimeout(h.recordTimer);
       commit();
     } else {
-      clearTimeout(h.recordTimer);
-      h.recordTimer = setTimeout(commit, 300);
+      h.recordTimer = setTimeout(commit, CONFIG.HISTORY_DEBOUNCE_MS);
+    }
+  }
+
+  function commitEditorChange(newValue, { immediate = false, renderNow = false } = {}) {
+    if (!DOM.editor) return;
+    if (DOM.editor.value !== newValue) {
+      DOM.editor.value = newValue;
+    }
+    state.buffers[state.currentMode] = newValue;
+    pushHistoryState(newValue, immediate);
+    if (renderNow) {
+      clearTimeout(state.debounceTimer);
+      renderPreview();
+    } else {
+      schedulePreviewUpdate();
     }
   }
 
   function undoChange() {
     const h = getActiveHistory();
-    if (!h) return;
+    if (!h || !DOM.editor) return;
 
-    // Si hay cambios pendientes en debounce o el editor tiene contenido más nuevo que el tope de la pila
-    if (h.recordTimer || (DOM.editor && DOM.editor.value !== h.stack[h.index])) {
+    if (h.recordTimer || DOM.editor.value !== h.stack[h.index]) {
       clearTimeout(h.recordTimer);
       h.recordTimer = null;
-      if (DOM.editor && DOM.editor.value !== h.stack[h.index]) {
-        h.stack = h.stack.slice(0, h.index + 1);
-        h.stack.push(DOM.editor.value);
-        if (h.stack.length > 50) h.stack.shift();
-        else h.index++;
+      if (DOM.editor.value !== h.stack[h.index]) {
+        pushToHistoryStack(h, DOM.editor.value);
       }
     }
 
@@ -406,7 +678,7 @@
 
   function redoChange() {
     const h = getActiveHistory();
-    if (!h) return;
+    if (!h || !DOM.editor) return;
 
     if (h.recordTimer) {
       clearTimeout(h.recordTimer);
@@ -428,57 +700,156 @@
   }
 
   function updateUndoButtonState() {
-    if (!DOM.btnUndo) return;
     const h = getActiveHistory();
-    const canUndo = h && h.index > 0;
-    DOM.btnUndo.style.opacity = canUndo ? '1' : '0.45';
-    DOM.btnUndo.style.pointerEvents = canUndo ? 'auto' : 'none';
+    const canUndo = Boolean(h && h.index > 0);
+    const canRedo = Boolean(h && h.index < h.stack.length - 1);
+
+    if (DOM.btnUndo) {
+      DOM.btnUndo.disabled = !canUndo;
+      DOM.btnUndo.setAttribute('aria-disabled', canUndo ? 'false' : 'true');
+      DOM.btnUndo.style.opacity = canUndo ? '1' : '0.45';
+      DOM.btnUndo.style.pointerEvents = canUndo ? 'auto' : 'none';
+    }
+    if (DOM.btnRedo) {
+      DOM.btnRedo.disabled = !canRedo;
+      DOM.btnRedo.setAttribute('aria-disabled', canRedo ? 'false' : 'true');
+    }
   }
 
-  // --- 6. Motor de Renderizado Unificado y Tolerante a Fallos ---
+  // --- 6. Sanitización Segura y Motor de Renderizado ---
 
-  function escapeHtml(str) {
-    if (!str || typeof str !== 'string') return '';
-    return str
-      .replace(/&/g, '&amp;')
-      .replace(/</g, '&lt;')
-      .replace(/>/g, '&gt;')
-      .replace(/"/g, '&quot;')
-      .replace(/'/g, '&#39;');
+  function configureDOMPurifyHooks() {
+    if (state.purifyHooksConfigured) return;
+    if (!window.DOMPurify || typeof window.DOMPurify.addHook !== 'function') return;
+
+    window.DOMPurify.addHook('afterSanitizeAttributes', (node) => {
+      if (!node || !node.tagName) return;
+      if (!state.activeSanitizeContext) return;
+      const tag = node.tagName.toLowerCase();
+
+      if (tag === 'use') {
+        if (state.activeSanitizeContext !== 'markdown') {
+          if (node.parentNode) node.parentNode.removeChild(node);
+          return;
+        }
+        const href = node.getAttribute('href') || '';
+        const xlinkHref = node.getAttribute('xlink:href') || '';
+        const targetHref = href || xlinkHref;
+        const isSafeInternalIcon = /^#icon-[a-z0-9-]+$/i.test(targetHref);
+        const hasMismatchXlink = href && xlinkHref && href !== xlinkHref;
+        if (!isSafeInternalIcon || hasMismatchXlink) {
+          if (node.parentNode) node.parentNode.removeChild(node);
+          return;
+        }
+      }
+
+      if (node.hasAttribute('target')) {
+        node.setAttribute('rel', 'noopener noreferrer');
+      }
+
+      if (state.activeSanitizeContext === 'moodle') {
+        if (node.hasAttribute('data-mermaid-code')) node.removeAttribute('data-mermaid-code');
+        if (node.hasAttribute('data-alert-type')) node.removeAttribute('data-alert-type');
+      }
+    });
+
+    state.purifyHooksConfigured = true;
   }
 
-  let mermaidRenderToken = 0;
-  let lastMermaidTheme = null;
+  function sanitizePreviewHtml(rawHtml, mode) {
+    if (!window.DOMPurify || typeof window.DOMPurify.sanitize !== 'function') {
+      return null;
+    }
+    configureDOMPurifyHooks();
 
-  /**
-   * Renderiza todos los diagramas Mermaid en el lienzo de vista previa.
-   * Maneja inicialización de tema adaptativo, errores de sintaxis en vivo y aislamiento DOM.
-   */
-  async function renderMermaidDiagrams() {
+    const isMarkdown = mode === 'markdown';
+    const prevContext = state.activeSanitizeContext;
+    state.activeSanitizeContext = isMarkdown ? 'markdown' : 'moodle';
+
+    try {
+      return window.DOMPurify.sanitize(rawHtml, {
+        USE_PROFILES: { html: true, svg: true, mathMl: true },
+        ADD_ATTR: isMarkdown
+          ? ['target', 'data-mermaid-code', 'data-alert-type', 'checked', 'disabled', 'start']
+          : ['target', 'checked', 'disabled', 'start'],
+        ADD_TAGS: isMarkdown ? ['use'] : []
+      });
+    } finally {
+      state.activeSanitizeContext = prevContext;
+    }
+  }
+
+  function sanitizeMermaidSvg(svgCode) {
+    if (!window.DOMPurify || typeof window.DOMPurify.sanitize !== 'function') {
+      return null;
+    }
+    configureDOMPurifyHooks();
+
+    const prevContext = state.activeSanitizeContext;
+    state.activeSanitizeContext = 'mermaid';
+
+    try {
+      return window.DOMPurify.sanitize(svgCode, {
+        USE_PROFILES: { svg: true, svgFilters: true }
+      });
+    } finally {
+      state.activeSanitizeContext = prevContext;
+    }
+  }
+
+  function renderFailClosedFallback(rawContent, reasonMsg) {
     if (!DOM.previewInner) return;
+    DOM.previewInner.textContent = '';
+
+    const banner = document.createElement('div');
+    banner.className = 'mermaid-syntax-hint';
+    const body = document.createElement('div');
+    body.className = 'mermaid-hint-body';
+    const title = document.createElement('strong');
+    title.textContent = 'Vista previa HTML bloqueada por seguridad';
+    const desc = document.createElement('span');
+    desc.textContent = reasonMsg;
+    body.appendChild(title);
+    body.appendChild(desc);
+    banner.appendChild(body);
+
+    const pre = document.createElement('pre');
+    pre.textContent = rawContent;
+
+    DOM.previewInner.appendChild(banner);
+    DOM.previewInner.appendChild(pre);
+  }
+
+  function cleanupMermaidDanglingNodes(uniqueId, outputEl) {
+    const dangling = document.getElementById('d' + uniqueId);
+    if (dangling) dangling.remove();
+    const dangling2 = document.getElementById(uniqueId);
+    if (dangling2 && dangling2.parentElement !== outputEl) dangling2.remove();
+  }
+
+  async function renderMermaidDiagrams() {
+    if (state.currentMode !== 'markdown' || !DOM.previewInner) return;
     const blocks = DOM.previewInner.querySelectorAll('.mermaid-block');
     if (blocks.length === 0) return;
 
-    if (!window.mermaid) {
-      // Mermaid aún descargando del CDN; se ejecutará automáticamente en __onMermaidReady
+    if (!window.mermaid || typeof window.mermaid.render !== 'function') {
+      state.missingLibsAtBoot.mermaid = true;
       return;
     }
 
-    const isDark = document.body.classList.contains('theme-dark') || 
-                   (DOM.previewWrap && DOM.previewWrap.classList.contains('theme-dark')) ||
-                   state.isDarkMode;
+    const isDark = state.isDarkMode || document.body.classList.contains('theme-dark');
 
-    if (lastMermaidTheme !== isDark) {
+    if (state.lastMermaidTheme !== isDark) {
       try {
         window.mermaid.initialize({
           startOnLoad: false,
           theme: isDark ? 'dark' : 'default',
-          securityLevel: 'loose',
+          securityLevel: 'strict',
           fontFamily: 'Montserrat, system-ui, -apple-system, sans-serif',
           fontSize: 13,
           flowchart: {
             useMaxWidth: true,
-            htmlLabels: true,
+            htmlLabels: false,
             padding: 18,
             curve: 'basis'
           },
@@ -503,20 +874,20 @@
             fontSize: '13px'
           }
         });
-        lastMermaidTheme = isDark;
+        state.lastMermaidTheme = isDark;
       } catch (initErr) {
         console.warn('[Mermaid] Error en inicialización:', initErr);
       }
     }
 
-    const currentToken = ++mermaidRenderToken;
+    const currentToken = ++state.mermaidRenderToken;
 
     for (let i = 0; i < blocks.length; i++) {
+      if (currentToken !== state.mermaidRenderToken || state.currentMode !== 'markdown') return;
+
       const block = blocks[i];
       const outputEl = block.querySelector('.mermaid-output');
-      const rawCode = block.dataset.mermaidCode 
-        ? decodeURIComponent(block.dataset.mermaidCode)
-        : (block.querySelector('.mermaid-raw') ? block.querySelector('.mermaid-raw').textContent : '');
+      const rawCode = extractMermaidCode(block);
 
       if (!outputEl || !rawCode || !rawCode.trim()) continue;
 
@@ -524,32 +895,28 @@
 
       try {
         const renderResult = await window.mermaid.render(uniqueId, rawCode.trim());
-        // Descartar si otro ciclo de renderizado inició mientras este se procesaba
-        if (currentToken !== mermaidRenderToken) return;
+        cleanupMermaidDanglingNodes(uniqueId, outputEl);
 
-        const svgCode = typeof renderResult === 'string' ? renderResult : (renderResult.svg || '');
-        outputEl.innerHTML = svgCode;
+        if (currentToken !== state.mermaidRenderToken || state.currentMode !== 'markdown') return;
+
+        const svgCode = typeof renderResult === 'string' ? renderResult : (renderResult && renderResult.svg ? renderResult.svg : '');
+        const safeSvg = sanitizeMermaidSvg(svgCode);
+
+        if (safeSvg === null) {
+          outputEl.classList.add('has-error');
+          outputEl.textContent = 'DOMPurify requerido para renderizar diagramas Mermaid de forma segura.';
+          continue;
+        }
+
+        outputEl.innerHTML = safeSvg;
         outputEl.classList.remove('has-error');
         outputEl.classList.add('rendered');
-
-        if (renderResult.bindFunctions) {
-          try {
-            renderResult.bindFunctions(outputEl);
-          } catch (bindErr) {
-            // Ignorado de forma segura
-          }
-        }
       } catch (err) {
-        if (currentToken !== mermaidRenderToken) return;
-
-        // Limpiar elementos residuales que Mermaid inyecta en el DOM ante fallos de sintaxis
-        const dangling = document.getElementById('d' + uniqueId);
-        if (dangling) dangling.remove();
-        const dangling2 = document.getElementById(uniqueId);
-        if (dangling2 && dangling2.parentElement !== outputEl) dangling2.remove();
+        cleanupMermaidDanglingNodes(uniqueId, outputEl);
+        if (currentToken !== state.mermaidRenderToken || state.currentMode !== 'markdown') return;
 
         outputEl.classList.add('has-error');
-        const firstLineErr = err.message ? err.message.split('\n')[0] : 'Error en sintaxis de diagrama';
+        const firstLineErr = err && err.message ? err.message.split('\n')[0] : 'Error en sintaxis de diagrama';
         outputEl.innerHTML = `
           <div class="mermaid-syntax-hint">
             <span class="mermaid-hint-icon">⚙️</span>
@@ -563,101 +930,133 @@
     }
   }
 
+  function highlightCodeBlocks() {
+    if (!DOM.previewInner) return;
+    if (!window.Prism) {
+      state.missingLibsAtBoot.prism = true;
+      return;
+    }
+    if (window.Prism.plugins && window.Prism.plugins.autoloader && !window.Prism.plugins.autoloader.languages_path) {
+      window.Prism.plugins.autoloader.languages_path = CONFIG.PRISM_AUTOLOADER_URL;
+    }
+    try {
+      window.Prism.highlightAllUnder(DOM.previewInner);
+    } catch (prismErr) {
+      console.warn('[Prism] Advertencia aislada en resaltado léxico:', prismErr);
+    }
+  }
+
+  function renderMathExpressions() {
+    if (!DOM.previewInner) return;
+    if (typeof window.renderMathInElement !== 'function') {
+      state.missingLibsAtBoot.katex = true;
+      return;
+    }
+    try {
+      window.renderMathInElement(DOM.previewInner, {
+        delimiters: [
+          { left: '\\[', right: '\\]', display: true },
+          { left: '\\(', right: '\\)', display: false },
+          { left: '$$', right: '$$', display: true },
+          { left: '$', right: '$', display: false }
+        ],
+        ignoredClasses: ['katex-ignore', 'mermaid', 'mermaid-output', 'mermaid-raw', 'mermaid-block'],
+        throwOnError: false,
+        errorColor: '#ef4444'
+      });
+    } catch (katexErr) {
+      console.warn('[KaTeX] Advertencia aislada en compilación matemática:', katexErr);
+    }
+  }
+
+  function updateLastUpdateTimestamp() {
+    if (!DOM.lastUpdate) return;
+    const now = new Date();
+    DOM.lastUpdate.textContent = 'Actualizado ' + now.toLocaleTimeString('es', {
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit'
+    });
+  }
+
   function renderPreview() {
     if (!DOM.editor || !DOM.previewInner) return;
 
     try {
-      const rawContent = DOM.editor.value ? DOM.editor.value.trim() : '';
+      const editorText = DOM.editor.value || '';
+      const rawContent = editorText.trim();
 
       if (!rawContent) {
+        state.mermaidRenderToken++;
         if (DOM.emptyState) DOM.emptyState.style.display = 'flex';
         DOM.previewInner.style.display = 'none';
-        DOM.previewInner.innerHTML = '';
+        DOM.previewInner.textContent = '';
         state.currentError = null;
         setRenderStatus('ok');
-        updateLineNumbers(null);
-        updateContentStatistics();
+        const metrics = countTextMetrics(editorText);
+        updateLineNumbers(null, metrics.totalLines);
+        updateContentStatistics(metrics);
+        if (DOM.lastUpdate) DOM.lastUpdate.textContent = '—';
         return;
       }
 
       if (DOM.emptyState) DOM.emptyState.style.display = 'none';
       DOM.previewInner.style.display = 'block';
 
-      // 1. Inyección de contenido según el modo activo con sanitización preventiva (DOMPurify)
       const rawHtml = state.currentMode === 'moodle'
-        ? DOM.editor.value
-        : (window.MarkdownEngine ? window.MarkdownEngine.parseMarkdown(DOM.editor.value) : DOM.editor.value);
+        ? editorText
+        : (window.MarkdownEngine && typeof window.MarkdownEngine.parseMarkdown === 'function'
+          ? window.MarkdownEngine.parseMarkdown(editorText)
+          : editorText);
 
-      const safeHtml = (typeof window.DOMPurify !== 'undefined' && typeof window.DOMPurify.sanitize === 'function')
-        ? window.DOMPurify.sanitize(rawHtml, {
-            USE_PROFILES: { html: true, svg: true, mathMl: true },
-            ADD_ATTR: ['target', 'data-mermaid-code', 'data-alert-type', 'checked', 'disabled', 'start'],
-            ADD_TAGS: ['use', 'annotation']
-          })
-        : rawHtml;
+      const safeHtml = sanitizePreviewHtml(rawHtml, state.currentMode);
+      if (safeHtml === null) {
+        state.mermaidRenderToken++;
+        renderFailClosedFallback(
+          editorText,
+          'DOMPurify no está disponible (posible bloqueo de red o CDN). Se muestra texto plano para prevenir ejecución XSS.'
+        );
+        const secErr = {
+          line: 1,
+          type: 'Seguridad',
+          message: 'Sanitizador DOMPurify no disponible: vista previa HTML bloqueada'
+        };
+        state.currentError = secErr;
+        setRenderStatus('error', secErr);
+        const metrics = countTextMetrics(editorText);
+        updateLineNumbers(secErr.line, metrics.totalLines);
+        updateContentStatistics(metrics);
+        showToast('Advertencia: DOMPurify no cargó; HTML bloqueado por seguridad');
+        return;
+      }
 
       DOM.previewInner.innerHTML = safeHtml;
 
-      // 2. Resaltado léxico de código (Prism.js)
-      if (window.Prism) {
-        if (window.Prism.plugins && window.Prism.plugins.autoloader && !window.Prism.plugins.autoloader.languages_path) {
-          window.Prism.plugins.autoloader.languages_path = 'https://cdn.jsdelivr.net/npm/prismjs@1.29.0/components/';
-        }
-        try {
-          Prism.highlightAllUnder(DOM.previewInner);
-        } catch (prismErr) {
-          console.warn('[Prism] Advertencia aislada en resaltado léxico:', prismErr);
-        }
-      }
+      highlightCodeBlocks();
+      renderMathExpressions();
 
-      // 3. Compilación matemática ultra-rápida (KaTeX)
-      if (typeof renderMathInElement === 'function') {
-        try {
-          renderMathInElement(DOM.previewInner, {
-            delimiters: [
-              { left: '\\[', right: '\\]', display: true },
-              { left: '\\(', right: '\\)', display: false },
-              { left: '$$',  right: '$$',  display: true },
-              { left: '$',   right: '$',   display: false }
-            ],
-            ignoredClasses: ['katex-ignore', 'mermaid', 'mermaid-output', 'mermaid-raw', 'mermaid-block'],
-            throwOnError: false,
-            errorColor: '#ef4444'
-          });
-        } catch (katexErr) {
-          console.warn('[KaTeX] Advertencia aislada en compilación matemática:', katexErr);
-        }
-      }
-
-      // 4. Renderizado asíncrono de Diagramas Mermaid (Modo Markdown)
       if (state.currentMode === 'markdown') {
         renderMermaidDiagrams();
+      } else {
+        state.mermaidRenderToken++;
       }
 
-      // 4. Inspección heurística de errores (Modo Moodle)
       let err = null;
-      if (state.currentMode === 'moodle' && window.Linter) {
-        err = window.Linter.inspectCriticalErrors(DOM.editor.value, DOM.previewInner);
+      if (state.currentMode === 'moodle' && window.Linter && typeof window.Linter.inspectCriticalErrors === 'function') {
+        err = window.Linter.inspectCriticalErrors(editorText, DOM.previewInner);
       }
       state.currentError = err;
 
       if (err) {
         setRenderStatus('error', err);
-        updateLineNumbers(err.line);
       } else {
         setRenderStatus('ok');
-        updateLineNumbers(null);
       }
 
-      const now = new Date();
-      if (DOM.lastUpdate) {
-        DOM.lastUpdate.textContent = 'Actualizado ' + now.toLocaleTimeString('es', {
-          hour: '2-digit',
-          minute: '2-digit',
-          second: '2-digit'
-        });
-      }
-      updateContentStatistics();
+      const metrics = countTextMetrics(editorText);
+      updateLineNumbers(err ? err.line : null, metrics.totalLines);
+      updateContentStatistics(metrics);
+      updateLastUpdateTimestamp();
     } catch (unexpectedRenderError) {
       console.error('[RenderPreview] Error crítico capturado:', unexpectedRenderError);
       setRenderStatus('error', {
@@ -670,56 +1069,75 @@
 
   function schedulePreviewUpdate() {
     setRenderStatus('updating');
-    updateLineNumbers(state.currentError ? state.currentError.line : null);
-    updateContentStatistics();
+    const text = DOM.editor ? DOM.editor.value : '';
+    const metrics = countTextMetrics(text);
+    updateLineNumbers(state.currentError ? state.currentError.line : null, metrics.totalLines);
+    updateContentStatistics(metrics);
     clearTimeout(state.debounceTimer);
     state.debounceTimer = setTimeout(renderPreview, CONFIG.DEBOUNCE_DELAY_MS);
   }
 
-  function updateLineNumbers(errorLine = null) {
+  function updateLineNumbers(errorLine = undefined, precomputedLines = null) {
     if (!DOM.editor || !DOM.lineNumbers) return;
 
-    const text = DOM.editor.value;
-    let totalLines = 1;
-    for (let i = 0; i < text.length; i++) {
-      if (text.charCodeAt(i) === 10) totalLines++;
-    }
+    const effectiveErrorLine = errorLine === undefined
+      ? (state.currentError ? state.currentError.line : null)
+      : errorLine;
 
-    // Memoización: evitar reconstrucción innecesaria del DOM si nada cambió
-    if (totalLines === state.lastLineCount && errorLine === state.lastErrorLine) {
+    const totalLines = typeof precomputedLines === 'number'
+      ? precomputedLines
+      : countTextMetrics(DOM.editor.value).totalLines;
+
+    if (totalLines === state.lastLineCount && effectiveErrorLine === state.lastErrorLine) {
       return;
     }
 
-    state.lastLineCount = totalLines;
-    state.lastErrorLine = errorLine;
+    const container = DOM.lineNumbers;
+    const prevErrorLine = state.lastErrorLine;
 
-    let html = '';
-    for (let i = 1; i <= totalLines; i++) {
-      html += errorLine === i ? `<div class="line-err">${i}</div>` : `<div>${i}</div>`;
+    if (prevErrorLine !== null && prevErrorLine >= 1 && prevErrorLine <= container.childElementCount) {
+      const prevNode = container.children[prevErrorLine - 1];
+      if (prevNode) prevNode.classList.remove('line-err');
     }
-    DOM.lineNumbers.innerHTML = html;
+
+    const currentCount = container.childElementCount;
+    if (currentCount < totalLines) {
+      const fragment = document.createDocumentFragment();
+      for (let i = currentCount + 1; i <= totalLines; i++) {
+        const div = document.createElement('div');
+        div.textContent = String(i);
+        fragment.appendChild(div);
+      }
+      container.appendChild(fragment);
+    } else if (currentCount > totalLines) {
+      while (container.childElementCount > totalLines && container.lastElementChild) {
+        container.lastElementChild.remove();
+      }
+    }
+
+    if (effectiveErrorLine !== null && effectiveErrorLine >= 1 && effectiveErrorLine <= totalLines) {
+      const errNode = container.children[effectiveErrorLine - 1];
+      if (errNode) errNode.classList.add('line-err');
+    }
+
+    state.lastLineCount = totalLines;
+    state.lastErrorLine = effectiveErrorLine;
   }
 
-  function updateContentStatistics() {
+  function updateContentStatistics(precomputedMetrics = null) {
     if (!DOM.editor || !DOM.charCount) return;
 
-    const text = DOM.editor.value || '';
-    const totalChars = text.length;
-    const trimmed = text.trim();
-    const totalWords = trimmed ? trimmed.split(/\s+/).length : 0;
-    let totalLines = 1;
-    for (let i = 0; i < text.length; i++) {
-      if (text.charCodeAt(i) === 10) totalLines++;
-    }
-
-    DOM.charCount.textContent = 
-      `${totalWords.toLocaleString()} palabras · ${totalChars.toLocaleString()} caracteres · ${totalLines.toLocaleString()} líneas`;
+    const metrics = precomputedMetrics || countTextMetrics(DOM.editor.value || '');
+    DOM.charCount.textContent =
+      `${metrics.totalWords.toLocaleString()} palabras · ${metrics.totalChars.toLocaleString()} caracteres · ${metrics.totalLines.toLocaleString()} líneas`;
   }
 
   function setRenderStatus(status, errorInfo = null) {
     if (!DOM.statusPill || !DOM.statusTxt) return;
 
-    DOM.statusPill.className = 'status-pill ' + status;
+    DOM.statusPill.classList.remove('ok', 'updating', 'error');
+    DOM.statusPill.classList.add(status);
+
     if (status === 'error' && errorInfo) {
       DOM.statusTxt.textContent = `⚠ ${errorInfo.type} L:${errorInfo.line}`;
       DOM.statusPill.title = `Clic para ir a la línea ${errorInfo.line}: ${errorInfo.message}`;
@@ -768,94 +1186,71 @@
 
   // --- 7. Operaciones de Edición, Zoom, Exportación y Archivos ---
 
-  function changeFontSize(delta) {
-    state.fontSize = Math.min(Math.max(state.fontSize + delta, CONFIG.FONT_SIZE_MIN), CONFIG.FONT_SIZE_MAX);
-    if (DOM.editor) DOM.editor.style.fontSize = `${state.fontSize}px`;
-    if (DOM.lineNumbers) DOM.lineNumbers.style.fontSize = `${state.fontSize}px`;
-    if (DOM.labelFontSize) DOM.labelFontSize.textContent = `${state.fontSize}px`;
-    if (DOM.valFontPopover) DOM.valFontPopover.textContent = `${state.fontSize}px`;
+  function pulseZoomButton(btnEl, timerKey) {
+    if (!btnEl) return;
+    clearTimeout(state[timerKey]);
+    btnEl.classList.remove('zoom-active');
+    requestAnimationFrame(() => {
+      if (!btnEl) return;
+      btnEl.classList.add('zoom-active');
+      state[timerKey] = setTimeout(() => {
+        if (btnEl) btnEl.classList.remove('zoom-active');
+      }, CONFIG.ZOOM_PULSE_MS);
+    });
+  }
+
+  function applyEditorFontSize(targetSize, { pulse = true } = {}) {
+    state.fontSize = Math.min(Math.max(targetSize, CONFIG.FONT_SIZE_MIN), CONFIG.FONT_SIZE_MAX);
+    const sizePx = `${state.fontSize}px`;
+
+    if (DOM.editor) DOM.editor.style.fontSize = sizePx;
+    if (DOM.lineNumbers) DOM.lineNumbers.style.fontSize = sizePx;
+    if (DOM.labelFontSize) DOM.labelFontSize.textContent = sizePx;
+    if (DOM.valFontPopover) DOM.valFontPopover.textContent = sizePx;
 
     if (DOM.btnFontReset) {
-      DOM.btnFontReset.title = `Tamaño de fuente: ${state.fontSize}px (Ctrl + Rueda para ajustar, clic para restablecer)`;
-      DOM.btnFontReset.classList.remove('zoom-active');
-      void DOM.btnFontReset.offsetWidth;
-      DOM.btnFontReset.classList.add('zoom-active');
-      clearTimeout(state.zoomPulseTimer);
-      state.zoomPulseTimer = setTimeout(() => {
-        if (DOM.btnFontReset) DOM.btnFontReset.classList.remove('zoom-active');
-      }, 350);
+      DOM.btnFontReset.title = `Tamaño de fuente: ${sizePx} (Ctrl + Rueda para ajustar, clic para restablecer)`;
+      if (pulse) pulseZoomButton(DOM.btnFontReset, 'zoomPulseTimer');
     }
     updateLineNumbers();
+  }
+
+  function applyPreviewZoom(targetZoom, { pulse = true } = {}) {
+    const min = CONFIG.PREVIEW_ZOOM_MIN;
+    const max = CONFIG.PREVIEW_ZOOM_MAX;
+    state.previewZoom = Math.min(Math.max(targetZoom, min), max);
+    const zoomLabel = `${state.previewZoom}%`;
+
+    if (DOM.previewCard) {
+      DOM.previewCard.style.zoom = '';
+    }
+    if (DOM.previewInner) {
+      const scaledFontPx = (CONFIG.PREVIEW_BASE_FONT_PX * state.previewZoom) / 100;
+      DOM.previewInner.style.setProperty('--preview-font-size', `${scaledFontPx}px`);
+    }
+    if (DOM.labelPreviewZoom) DOM.labelPreviewZoom.textContent = zoomLabel;
+    if (DOM.valPreviewPopover) DOM.valPreviewPopover.textContent = zoomLabel;
+
+    if (DOM.btnPreviewZoomReset) {
+      DOM.btnPreviewZoomReset.title = `Zoom: ${zoomLabel} (Ctrl + Rueda para ajustar, clic para restablecer)`;
+      if (pulse) pulseZoomButton(DOM.btnPreviewZoomReset, 'previewZoomPulseTimer');
+    }
+  }
+
+  function changeFontSize(delta) {
+    applyEditorFontSize(state.fontSize + delta);
   }
 
   function changePreviewZoom(delta) {
-    const min = CONFIG.PREVIEW_ZOOM_MIN || 50;
-    const max = CONFIG.PREVIEW_ZOOM_MAX || 200;
-    const step = CONFIG.PREVIEW_ZOOM_STEP || 10;
-    state.previewZoom = Math.min(Math.max(state.previewZoom + (delta * step), min), max);
-
-    if (DOM.previewCard) {
-      DOM.previewCard.style.zoom = `${state.previewZoom}%`;
-    }
-    if (DOM.labelPreviewZoom) {
-      DOM.labelPreviewZoom.textContent = `${state.previewZoom}%`;
-    }
-    if (DOM.valPreviewPopover) {
-      DOM.valPreviewPopover.textContent = `${state.previewZoom}%`;
-    }
-
-    if (DOM.btnPreviewZoomReset) {
-      DOM.btnPreviewZoomReset.title = `Zoom: ${state.previewZoom}% (Ctrl + Rueda para ajustar, clic para restablecer)`;
-      DOM.btnPreviewZoomReset.classList.remove('zoom-active');
-      void DOM.btnPreviewZoomReset.offsetWidth;
-      DOM.btnPreviewZoomReset.classList.add('zoom-active');
-      clearTimeout(state.previewZoomPulseTimer);
-      state.previewZoomPulseTimer = setTimeout(() => {
-        if (DOM.btnPreviewZoomReset) DOM.btnPreviewZoomReset.classList.remove('zoom-active');
-      }, 350);
-    }
+    applyPreviewZoom(state.previewZoom + (delta * CONFIG.PREVIEW_ZOOM_STEP));
   }
 
   function resetEditorFont() {
-    state.fontSize = CONFIG.DEFAULT_FONT_SIZE;
-    if (DOM.editor) DOM.editor.style.fontSize = `${state.fontSize}px`;
-    if (DOM.lineNumbers) DOM.lineNumbers.style.fontSize = `${state.fontSize}px`;
-    if (DOM.labelFontSize) DOM.labelFontSize.textContent = `${state.fontSize}px`;
-    if (DOM.valFontPopover) DOM.valFontPopover.textContent = `${state.fontSize}px`;
-    if (DOM.btnFontReset) {
-      DOM.btnFontReset.title = `Tamaño de fuente: ${state.fontSize}px (Ctrl + Rueda para ajustar, clic para restablecer)`;
-      DOM.btnFontReset.classList.remove('zoom-active');
-      void DOM.btnFontReset.offsetWidth;
-      DOM.btnFontReset.classList.add('zoom-active');
-      clearTimeout(state.zoomPulseTimer);
-      state.zoomPulseTimer = setTimeout(() => {
-        if (DOM.btnFontReset) DOM.btnFontReset.classList.remove('zoom-active');
-      }, 350);
-    }
-    updateLineNumbers();
+    applyEditorFontSize(CONFIG.DEFAULT_FONT_SIZE);
   }
 
   function resetPreviewZoom() {
-    state.previewZoom = CONFIG.DEFAULT_PREVIEW_ZOOM || 100;
-    if (DOM.previewCard) {
-      DOM.previewCard.style.zoom = '100%';
-    }
-    if (DOM.labelPreviewZoom) {
-      DOM.labelPreviewZoom.textContent = '100%';
-    }
-    if (DOM.valPreviewPopover) {
-      DOM.valPreviewPopover.textContent = '100%';
-    }
-    if (DOM.btnPreviewZoomReset) {
-      DOM.btnPreviewZoomReset.title = 'Zoom: 100% (Ctrl + Rueda para ajustar, clic para restablecer)';
-      DOM.btnPreviewZoomReset.classList.remove('zoom-active');
-      void DOM.btnPreviewZoomReset.offsetWidth;
-      DOM.btnPreviewZoomReset.classList.add('zoom-active');
-      clearTimeout(state.previewZoomPulseTimer);
-      state.previewZoomPulseTimer = setTimeout(() => {
-        if (DOM.btnPreviewZoomReset) DOM.btnPreviewZoomReset.classList.remove('zoom-active');
-      }, 350);
-    }
+    applyPreviewZoom(CONFIG.DEFAULT_PREVIEW_ZOOM);
   }
 
   function resetZoom() {
@@ -863,19 +1258,22 @@
     resetPreviewZoom();
   }
 
-  function applyTheme(isDark) {
-    state.isDarkMode = isDark;
-    if (DOM.previewWrap) DOM.previewWrap.classList.toggle('theme-dark', state.isDarkMode);
+  function applyTheme(isDark, { persist = true } = {}) {
+    state.isDarkMode = Boolean(isDark);
+    document.body.classList.toggle('theme-dark', state.isDarkMode);
+    if (DOM.previewWrap) DOM.previewWrap.classList.remove('theme-dark');
 
-    const useEl = DOM.themeIcon ? DOM.themeIcon.querySelector('use') : null;
-    if (useEl) {
-      useEl.setAttribute('href', state.isDarkMode ? '#icon-moon' : '#icon-sun');
+    if (DOM.btnToggleTheme) {
+      DOM.btnToggleTheme.setAttribute('aria-pressed', state.isDarkMode ? 'true' : 'false');
     }
+    setSvgUseHref(DOM.themeIcon, state.isDarkMode ? '#icon-moon' : '#icon-sun');
     if (DOM.themeText) {
       DOM.themeText.textContent = state.isDarkMode ? 'Oscuro' : 'Claro';
     }
 
-    SafeStorage.set('suite_preview_theme', state.isDarkMode ? 'dark' : 'light');
+    if (persist) {
+      SafeStorage.set(CONFIG.THEME_STORAGE_KEY, state.isDarkMode ? 'dark' : 'light');
+    }
 
     if (state.currentMode === 'markdown') {
       renderMermaidDiagrams();
@@ -889,7 +1287,7 @@
   async function copyTextSafely(text, successMsg) {
     if (!text) {
       showToast('No hay contenido para copiar');
-      return;
+      return false;
     }
 
     try {
@@ -904,26 +1302,63 @@
         document.body.appendChild(dummyTextarea);
         dummyTextarea.focus();
         dummyTextarea.select();
-        document.execCommand('copy');
+        const copied = document.execCommand('copy');
         document.body.removeChild(dummyTextarea);
+        if (!copied) {
+          throw new Error('document.execCommand("copy") devolvió false');
+        }
       }
       showToast(successMsg);
+      return true;
     } catch (err) {
       console.warn('[Clipboard] Fallo al copiar texto:', err);
       showToast('No se pudo acceder al portapapeles');
+      return false;
     }
   }
 
+  function flashButtonLabel(btn, activeLabel, defaultLabel, activeClass = '') {
+    if (!btn) return;
+    const prevTimer = buttonFeedbackTimers.get(btn);
+    if (prevTimer) clearTimeout(prevTimer);
+
+    if (activeClass) btn.classList.add(activeClass);
+    const label = btn.querySelector('span');
+    if (label) label.textContent = activeLabel;
+
+    const timer = setTimeout(() => {
+      buttonFeedbackTimers.delete(btn);
+      if (activeClass) btn.classList.remove(activeClass);
+      if (label) label.textContent = defaultLabel;
+    }, CONFIG.COPY_FEEDBACK_MS);
+    buttonFeedbackTimers.set(btn, timer);
+  }
+
   async function copyCodeToClipboard() {
-    if (!DOM.editor || !DOM.editor.value) return;
-
-    await copyTextSafely(DOM.editor.value, 'Código copiado al portapapeles');
-
-    if (DOM.btnCopyCode) {
-      const originalHtml = DOM.btnCopyCode.innerHTML;
-      DOM.btnCopyCode.innerHTML = '<svg class="icon"><use href="#icon-check"></use></svg> <span class="btn-label">¡Copiado!</span>';
-      setTimeout(() => { if (DOM.btnCopyCode) DOM.btnCopyCode.innerHTML = originalHtml; }, 1800);
+    if (!DOM.editor) return;
+    const content = DOM.editor.value;
+    if (!content) {
+      showToast('No hay contenido para copiar');
+      return;
     }
+
+    const ok = await copyTextSafely(content, 'Código copiado al portapapeles');
+    if (!ok || !DOM.btnCopyCode) return;
+
+    clearTimeout(state.copyCodeTimer);
+    const svgEl = DOM.btnCopyCode.querySelector('svg');
+    const labelEl = DOM.btnCopyCode.querySelector('.btn-label');
+
+    setSvgUseHref(svgEl, '#icon-check');
+    if (labelEl) labelEl.textContent = '¡Copiado!';
+
+    state.copyCodeTimer = setTimeout(() => {
+      state.copyCodeTimer = null;
+      if (!DOM.btnCopyCode) return;
+      setSvgUseHref(DOM.btnCopyCode.querySelector('svg'), '#icon-copy');
+      const restoredLabel = DOM.btnCopyCode.querySelector('.btn-label');
+      if (restoredLabel) restoredLabel.textContent = 'Copiar';
+    }, CONFIG.COPY_FEEDBACK_MS);
   }
 
   function restoreDefaultTemplate() {
@@ -931,7 +1366,7 @@
 
     const defaultText = state.currentMode === 'moodle' ? DEFAULT_MOODLE_TEMPLATE : DEFAULT_MARKDOWN_TEMPLATE;
     const hasModifications = DOM.editor.value && DOM.editor.value !== defaultText;
-    
+
     if (hasModifications) {
       const confirmed = confirm(
         '¿Deseas restablecer la plantilla inicial?\n\n' +
@@ -941,10 +1376,7 @@
     }
 
     pushHistoryState(DOM.editor.value, true);
-    DOM.editor.value = defaultText;
-    state.buffers[state.currentMode] = defaultText;
-    pushHistoryState(defaultText, true);
-    schedulePreviewUpdate();
+    commitEditorChange(defaultText, { immediate: true });
     showToast('Plantilla restablecida');
   }
 
@@ -952,10 +1384,7 @@
     if (!DOM.editor || !DOM.editor.value) return;
 
     pushHistoryState(DOM.editor.value, true);
-    DOM.editor.value = '';
-    state.buffers[state.currentMode] = '';
-    pushHistoryState('', true);
-    schedulePreviewUpdate();
+    commitEditorChange('', { immediate: true });
     showToast('Editor limpio (Ctrl + Z para deshacer)');
   }
 
@@ -976,7 +1405,7 @@
       document.body.appendChild(downloadAnchor);
       downloadAnchor.click();
       document.body.removeChild(downloadAnchor);
-      URL.revokeObjectURL(objectUrl);
+      setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
 
       showToast(`Archivo ${filename} descargado`);
     } catch (err) {
@@ -985,43 +1414,48 @@
     }
   }
 
+  function getFileExtension(filename) {
+    if (!filename || typeof filename !== 'string') return '';
+    const dotIdx = filename.lastIndexOf('.');
+    if (dotIdx <= 0 || dotIdx === filename.length - 1) return '';
+    return filename.slice(dotIdx).toLowerCase();
+  }
+
   function loadFileContent(file) {
     if (!file) return;
 
-    // Validación de seguridad de tamaño
     if (file.size > CONFIG.MAX_FILE_SIZE_BYTES) {
       showToast(`El archivo supera el límite de seguridad (${CONFIG.MAX_FILE_SIZE_BYTES / (1024 * 1024)} MB)`);
       return;
     }
 
-    // Validación de extensión permitida
-    const extension = '.' + file.name.split('.').pop().toLowerCase();
-    if (!CONFIG.ALLOWED_EXTENSIONS.includes(extension)) {
-      showToast(`Formato "${extension}" no compatible. Usa archivos de texto (.html, .md, .txt)`);
+    const extension = getFileExtension(file.name);
+    if (!extension || !CONFIG.ALLOWED_EXTENSIONS.includes(extension)) {
+      const label = extension || 'sin extensión';
+      showToast(`Formato "${label}" no compatible. Usa archivos de texto (${CONFIG.ALLOWED_EXTENSIONS.join(', ')})`);
       return;
     }
 
     const reader = new FileReader();
     reader.onload = (event) => {
-      const content = event.target.result;
-
-      // Detección y conmutación inteligente de modo según la extensión del archivo
-      const isMdFile = extension === '.md' || extension === '.markdown';
-      const isHtmlFile = extension === '.html' || extension === '.htm';
-
-      if (isMdFile && state.currentMode !== 'markdown') {
-        selectMode('markdown');
-      } else if (isHtmlFile && state.currentMode !== 'moodle') {
-        selectMode('moodle');
+      const content = event && event.target ? event.target.result : null;
+      if (typeof content !== 'string' || !DOM.editor) {
+        showToast('Error de lectura: contenido de archivo inválido');
+        return;
       }
 
-      pushHistoryState(DOM.editor.value, true);
-      DOM.editor.value = content;
-      state.buffers[state.currentMode] = content;
-      pushHistoryState(content, true);
-      updateLineNumbers();
-      updateContentStatistics();
-      schedulePreviewUpdate();
+      const isMdFile = extension === '.md' || extension === '.markdown';
+      const isHtmlFile = extension === '.html' || extension === '.htm';
+      const targetMode = isMdFile ? 'markdown' : (isHtmlFile ? 'moodle' : state.currentMode);
+
+      if (targetMode !== state.currentMode) {
+        resetModeBufferAndHistory(targetMode, content);
+        selectMode(targetMode);
+      } else {
+        pushHistoryState(DOM.editor.value, true);
+        commitEditorChange(content, { immediate: true, renderNow: true });
+      }
+
       showToast(`Archivo "${file.name}" cargado con éxito`);
     };
     reader.onerror = () => {
@@ -1034,96 +1468,93 @@
   }
 
   // --- 8. Modales y Easter Egg ---
+
   function openShortcutsModal() {
-    state.lastFocusedElement = document.activeElement;
-    if (DOM.shortcutsModal) {
-      DOM.shortcutsModal.classList.add('open');
-      if (DOM.btnCloseModal) DOM.btnCloseModal.focus();
-    }
+    openModal(DOM.shortcutsModal, DOM.btnCloseModal);
   }
 
   function closeShortcutsModal() {
-    if (DOM.shortcutsModal) DOM.shortcutsModal.classList.remove('open');
-    if (state.lastFocusedElement && typeof state.lastFocusedElement.focus === 'function') {
-      state.lastFocusedElement.focus();
-      state.lastFocusedElement = null;
+    if (state.activeModal && state.activeModal.element === DOM.shortcutsModal) {
+      closeActiveModal();
     }
   }
 
   function closeRickrollModal() {
-    if (DOM.rickrollModal) {
-      DOM.rickrollModal.classList.remove('open');
-    }
-    if (state.lastFocusedElement && typeof state.lastFocusedElement.focus === 'function') {
-      state.lastFocusedElement.focus();
-      state.lastFocusedElement = null;
+    if (state.activeModal && state.activeModal.element === DOM.rickrollModal) {
+      closeActiveModal();
     }
   }
 
   function isMobileOrTablet() {
-    return window.matchMedia('(max-width: 1024px)').matches || ('ontouchstart' in window && window.innerWidth <= 1024);
+    return window.matchMedia(`(max-width: ${CONFIG.TABLET_BREAKPOINT_PX}px)`).matches ||
+      ('ontouchstart' in window && window.innerWidth <= CONFIG.TABLET_BREAKPOINT_PX);
   }
 
-  function closeAllZoomPopovers() {
+  function closeAllZoomPopovers({ restoreTriggerFocus = false } = {}) {
+    const editorWasOpen = DOM.editorZoomPopover && DOM.editorZoomPopover.classList.contains('open');
+    const previewWasOpen = DOM.previewZoomPopover && DOM.previewZoomPopover.classList.contains('open');
+
     if (DOM.editorZoomPopover) DOM.editorZoomPopover.classList.remove('open');
     if (DOM.previewZoomPopover) DOM.previewZoomPopover.classList.remove('open');
     if (DOM.btnFontReset) DOM.btnFontReset.setAttribute('aria-expanded', 'false');
     if (DOM.btnPreviewZoomReset) DOM.btnPreviewZoomReset.setAttribute('aria-expanded', 'false');
+
+    if (restoreTriggerFocus) {
+      if (editorWasOpen && DOM.btnFontReset) DOM.btnFontReset.focus();
+      else if (previewWasOpen && DOM.btnPreviewZoomReset) DOM.btnPreviewZoomReset.focus();
+    }
   }
 
   function setupRickrollEasterEgg() {
     let waitingForReturn = false;
 
+    const cleanupReturnListeners = () => {
+      window.removeEventListener('focus', onUserReturn);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+    };
+
+    const onUserReturn = () => {
+      if (!waitingForReturn) return;
+      waitingForReturn = false;
+      cleanupReturnListeners();
+
+      if (DOM.rickrollModal) {
+        openModal(DOM.rickrollModal, DOM.btnRickrollOk);
+      }
+      showToast('🎵 ¡Has sido Rickrolleado! 🕺');
+    };
+
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'visible') {
+        onUserReturn();
+      }
+    };
+
     const triggerRickroll = () => {
+      cleanupReturnListeners();
+      window.open('surprise.html', '_blank', 'noopener,noreferrer');
+
       waitingForReturn = true;
-
-      // 1. Abrir pantalla secreta sin anuncios en una pestaña nueva
-      window.open('surprise.html', '_blank');
-
-      // 2. Preparar el detector para cuando el usuario regrese a esta pestaña
-      const onUserReturn = () => {
-        if (!waitingForReturn) return;
-        waitingForReturn = false;
-
-        window.removeEventListener('focus', onUserReturn);
-        document.removeEventListener('visibilitychange', onVisibilityChange);
-
-        // Desplegar la ventana flotante de bienvenida sorpresa
-        if (DOM.rickrollModal) {
-          state.lastFocusedElement = document.activeElement;
-          DOM.rickrollModal.classList.add('open');
-          if (DOM.btnRickrollOk) DOM.btnRickrollOk.focus();
-        }
-        showToast('🎵 ¡Has sido Rickrolleado! 🕺');
-      };
-
-      const onVisibilityChange = () => {
-        if (document.visibilityState === 'visible') {
-          onUserReturn();
-        }
-      };
-
       window.addEventListener('focus', onUserReturn);
       document.addEventListener('visibilitychange', onVisibilityChange);
     };
 
-    // Vincular al badge de versión del Workspace y al badge de Antigravity (Accesible por teclado)
-    const handleBadgeKey = (e) => {
-      if (e.key === 'Enter' || e.key === ' ') {
-        e.preventDefault();
-        triggerRickroll();
+    const bindInteractiveBadge = (el) => {
+      if (!el) return;
+      el.addEventListener('click', triggerRickroll);
+      if (el.tagName !== 'BUTTON') {
+        el.addEventListener('keydown', (e) => {
+          if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault();
+            triggerRickroll();
+          }
+        });
       }
     };
-    if (DOM.versionBadge) {
-      DOM.versionBadge.addEventListener('click', triggerRickroll);
-      DOM.versionBadge.addEventListener('keydown', handleBadgeKey);
-    }
-    if (DOM.antigravityBadge) {
-      DOM.antigravityBadge.addEventListener('click', triggerRickroll);
-      DOM.antigravityBadge.addEventListener('keydown', handleBadgeKey);
-    }
 
-    // Eventos de cierre del modal de retorno
+    bindInteractiveBadge(DOM.versionBadge);
+    bindInteractiveBadge(DOM.antigravityBadge);
+
     if (DOM.btnCloseRickroll) {
       DOM.btnCloseRickroll.addEventListener('click', closeRickrollModal);
     }
@@ -1136,20 +1567,31 @@
       });
     }
 
-    // Atajo global: Cerrar cualquier modal o popover activo con Escape, o salir de pantalla completa
+    // Gestión global de foco en modales (Tab trap) y tecla Escape
     window.addEventListener('keydown', (e) => {
-      if (e.key === 'Escape') {
-        const hasOpenModal = (DOM.shortcutsModal && DOM.shortcutsModal.classList.contains('open')) ||
-                             (DOM.rickrollModal && DOM.rickrollModal.classList.contains('open')) ||
-                             (DOM.modeSwitchModal && DOM.modeSwitchModal.classList.contains('open')) ||
-                             (DOM.editorZoomPopover && DOM.editorZoomPopover.classList.contains('open')) ||
-                             (DOM.previewZoomPopover && DOM.previewZoomPopover.classList.contains('open'));
+      if (e.key === 'Tab' && state.activeModal) {
+        const focusables = getFocusableElements(state.activeModal.element);
+        if (focusables.length === 0) {
+          e.preventDefault();
+          return;
+        }
+        const first = focusables[0];
+        const last = focusables[focusables.length - 1];
+        if (e.shiftKey && (document.activeElement === first || !state.activeModal.element.contains(document.activeElement))) {
+          e.preventDefault();
+          last.focus();
+        } else if (!e.shiftKey && (document.activeElement === last || !state.activeModal.element.contains(document.activeElement))) {
+          e.preventDefault();
+          first.focus();
+        }
+        return;
+      }
 
-        if (hasOpenModal) {
-          closeRickrollModal();
-          closeShortcutsModal();
-          closeModeSwitchModal();
-          closeAllZoomPopovers();
+      if (e.key === 'Escape') {
+        if (hasAnyOpenPopover()) {
+          closeAllZoomPopovers({ restoreTriggerFocus: true });
+        } else if (state.activeModal) {
+          closeActiveModal();
         } else if (state.isPreviewFullscreen) {
           togglePreviewFullscreen(false);
         }
@@ -1159,50 +1601,47 @@
 
   // --- 9. Registro Seguro de Eventos ---
 
-  function setupHubEvents() {
-    const handleCardClick = (e, mode) => {
-      // Si el usuario simplemente está seleccionando texto, no activar la tarjeta
+  function bindModeTrigger(el, mode) {
+    if (!el) return;
+    el.addEventListener('click', () => {
       const sel = window.getSelection ? window.getSelection().toString() : '';
       if (sel && sel.trim().length > 0) return;
       selectMode(mode);
-    };
-
-    if (DOM.cardModeMoodle) {
-      DOM.cardModeMoodle.addEventListener('click', (e) => handleCardClick(e, 'moodle'));
+    });
+    if (el.tagName !== 'BUTTON') {
+      el.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          selectMode(mode);
+        }
+      });
     }
-    if (DOM.cardModeMarkdown) {
-      DOM.cardModeMarkdown.addEventListener('click', (e) => handleCardClick(e, 'markdown'));
+  }
+
+  function setupHubEvents() {
+    bindModeTrigger(DOM.cardModeMoodle, 'moodle');
+    bindModeTrigger(DOM.cardModeMarkdown, 'markdown');
+
+    const brandTargets = [];
+    if (DOM.brandTitle) brandTargets.push(DOM.brandTitle);
+    if (DOM.brandIcon && (!DOM.brandTitle || !DOM.brandTitle.contains(DOM.brandIcon))) {
+      brandTargets.push(DOM.brandIcon);
     }
 
-    const handleCardKey = (e, mode) => {
-      if (e.key === 'Enter' || e.key === ' ') {
-        e.preventDefault();
-        selectMode(mode);
+    brandTargets.forEach((el) => {
+      el.addEventListener('click', showHub);
+      if (el.tagName !== 'BUTTON') {
+        el.addEventListener('keydown', (e) => {
+          if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault();
+            showHub();
+          }
+        });
       }
-    };
-    if (DOM.cardModeMoodle) DOM.cardModeMoodle.addEventListener('keydown', (e) => handleCardKey(e, 'moodle'));
-    if (DOM.cardModeMarkdown) DOM.cardModeMarkdown.addEventListener('keydown', (e) => handleCardKey(e, 'markdown'));
+    });
 
-    // Clic o tecla Enter/Espacio en logo o título para volver a la pantalla de bienvenida (Hub)
-    const handleBrandKey = (e) => {
-      if (e.key === 'Enter' || e.key === ' ') {
-        e.preventDefault();
-        showHub();
-      }
-    };
-    if (DOM.brandIcon) {
-      DOM.brandIcon.addEventListener('click', showHub);
-      DOM.brandIcon.addEventListener('keydown', handleBrandKey);
-    }
-    if (DOM.brandTitle) {
-      DOM.brandTitle.addEventListener('click', showHub);
-      DOM.brandTitle.addEventListener('keydown', handleBrandKey);
-    }
-
-    // Botón único conmutador de modo
     if (DOM.btnSwitchMode) DOM.btnSwitchMode.addEventListener('click', handleSmartModeSwitch);
 
-    // Eventos del modal inteligente de cambio de modo
     if (DOM.btnOptTransform) DOM.btnOptTransform.addEventListener('click', executeTransform);
     if (DOM.btnOptClean) DOM.btnOptClean.addEventListener('click', executeCleanSwitch);
     if (DOM.btnCloseModeModal) DOM.btnCloseModeModal.addEventListener('click', closeModeSwitchModal);
@@ -1214,51 +1653,49 @@
     }
   }
 
+  function bindZoomPopoverTrigger(triggerBtn, popoverEl, resetFn, toastText) {
+    if (!triggerBtn) return;
+    triggerBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      if (!isMobileOrTablet()) {
+        resetFn();
+        showToast(toastText);
+        return;
+      }
+      const wasOpen = Boolean(popoverEl && popoverEl.classList.contains('open'));
+      closeAllZoomPopovers();
+      if (!wasOpen && popoverEl) {
+        popoverEl.classList.add('open');
+        triggerBtn.setAttribute('aria-expanded', 'true');
+      }
+    });
+  }
+
   function setupToolbarEvents() {
     if (DOM.btnResetTemplate) DOM.btnResetTemplate.addEventListener('click', restoreDefaultTemplate);
     if (DOM.btnClearEditor) DOM.btnClearEditor.addEventListener('click', clearEditorContent);
     if (DOM.btnToggleTheme) DOM.btnToggleTheme.addEventListener('click', toggleTheme);
     if (DOM.btnCopyCode) DOM.btnCopyCode.addEventListener('click', copyCodeToClipboard);
     if (DOM.btnUndo) DOM.btnUndo.addEventListener('click', undoChange);
+    if (DOM.btnRedo) DOM.btnRedo.addEventListener('click', redoChange);
     if (DOM.btnSaveFile) DOM.btnSaveFile.addEventListener('click', downloadCurrentFile);
     if (DOM.btnPrint) DOM.btnPrint.addEventListener('click', () => window.print());
     if (DOM.btnShowShortcuts) DOM.btnShowShortcuts.addEventListener('click', openShortcutsModal);
     if (DOM.btnCloseModal) DOM.btnCloseModal.addEventListener('click', closeShortcutsModal);
     if (DOM.btnToggleFullscreen) DOM.btnToggleFullscreen.addEventListener('click', () => togglePreviewFullscreen());
 
-    if (DOM.btnFontReset) {
-      DOM.btnFontReset.addEventListener('click', (e) => {
-        e.stopPropagation();
-        if (!isMobileOrTablet()) {
-          resetEditorFont();
-          showToast('Tamaño de fuente restablecido a 14px');
-          return;
-        }
-        const wasOpen = DOM.editorZoomPopover && DOM.editorZoomPopover.classList.contains('open');
-        closeAllZoomPopovers();
-        if (!wasOpen && DOM.editorZoomPopover) {
-          DOM.editorZoomPopover.classList.add('open');
-          DOM.btnFontReset.setAttribute('aria-expanded', 'true');
-        }
-      });
-    }
-
-    if (DOM.btnPreviewZoomReset) {
-      DOM.btnPreviewZoomReset.addEventListener('click', (e) => {
-        e.stopPropagation();
-        if (!isMobileOrTablet()) {
-          resetPreviewZoom();
-          showToast('Zoom de vista previa restablecido a 100%');
-          return;
-        }
-        const wasOpen = DOM.previewZoomPopover && DOM.previewZoomPopover.classList.contains('open');
-        closeAllZoomPopovers();
-        if (!wasOpen && DOM.previewZoomPopover) {
-          DOM.previewZoomPopover.classList.add('open');
-          DOM.btnPreviewZoomReset.setAttribute('aria-expanded', 'true');
-        }
-      });
-    }
+    bindZoomPopoverTrigger(
+      DOM.btnFontReset,
+      DOM.editorZoomPopover,
+      resetEditorFont,
+      `Tamaño de fuente restablecido a ${CONFIG.DEFAULT_FONT_SIZE}px`
+    );
+    bindZoomPopoverTrigger(
+      DOM.btnPreviewZoomReset,
+      DOM.previewZoomPopover,
+      resetPreviewZoom,
+      `Zoom de vista previa restablecido a ${CONFIG.DEFAULT_PREVIEW_ZOOM}%`
+    );
 
     if (DOM.btnFontPopoverDec) DOM.btnFontPopoverDec.addEventListener('click', (e) => { e.stopPropagation(); changeFontSize(-1); });
     if (DOM.btnFontPopoverInc) DOM.btnFontPopoverInc.addEventListener('click', (e) => { e.stopPropagation(); changeFontSize(1); });
@@ -1277,7 +1714,7 @@
     if (DOM.btnOpenFile && DOM.fileInput) {
       DOM.btnOpenFile.addEventListener('click', () => {
         DOM.fileInput.value = '';
-        DOM.fileInput.accept = '.html,.htm,.md,.markdown,.txt';
+        DOM.fileInput.accept = CONFIG.ALLOWED_EXTENSIONS.join(',');
         DOM.fileInput.click();
       });
 
@@ -1298,86 +1735,92 @@
       DOM.statusPill.addEventListener('click', () => {
         if (state.currentError) jumpToLine(state.currentError.line);
       });
+      if (DOM.statusPill.tagName !== 'BUTTON') {
+        DOM.statusPill.addEventListener('keydown', (e) => {
+          if ((e.key === 'Enter' || e.key === ' ') && state.currentError) {
+            e.preventDefault();
+            jumpToLine(state.currentError.line);
+          }
+        });
+      }
     }
 
-    // Delegación de eventos interactivos en vista previa (Copiar código y exportar SVG de diagramas)
     if (DOM.previewInner) {
-      DOM.previewInner.addEventListener('click', async (e) => {
-        // 1. Botón Copiar bloque de código estándar
-        const copyCodeBtn = e.target.closest('.btn-copy-code-block');
-        if (copyCodeBtn) {
-          const wrapper = copyCodeBtn.closest('.code-block-wrapper');
-          const codeEl = wrapper ? wrapper.querySelector('pre code') : null;
-          if (codeEl) {
-            await copyTextSafely(codeEl.textContent, 'Código copiado al portapapeles');
-            copyCodeBtn.classList.add('copied');
-            const label = copyCodeBtn.querySelector('span');
-            if (label) label.textContent = '¡Copiado!';
-            setTimeout(() => {
-              copyCodeBtn.classList.remove('copied');
-              if (label) label.textContent = 'Copiar';
-            }, 1800);
-          }
-          return;
-        }
-
-        // 2. Botón Copiar código fuente de Diagrama Mermaid
-        const copyMermaidBtn = e.target.closest('.btn-copy-mermaid-source');
-        if (copyMermaidBtn) {
-          const block = copyMermaidBtn.closest('.mermaid-block');
-          const rawCode = block && block.dataset.mermaidCode
-            ? decodeURIComponent(block.dataset.mermaidCode)
-            : (block && block.querySelector('.mermaid-raw') ? block.querySelector('.mermaid-raw').textContent : '');
-          if (rawCode) {
-            await copyTextSafely(rawCode, 'Sintaxis Mermaid copiada al portapapeles');
-            const label = copyMermaidBtn.querySelector('span');
-            if (label) {
-              label.textContent = '¡Copiado!';
-              setTimeout(() => { label.textContent = 'Copiar'; }, 1800);
-            }
-          }
-          return;
-        }
-
-        // 3. Botón Copiar SVG vectorial generado de Diagrama Mermaid
-        const copySvgBtn = e.target.closest('.btn-copy-mermaid-svg');
-        if (copySvgBtn) {
-          const block = copySvgBtn.closest('.mermaid-block');
-          const svgEl = block ? block.querySelector('.mermaid-output svg') : null;
-          if (svgEl) {
-            await copyTextSafely(svgEl.outerHTML, 'SVG del diagrama copiado al portapapeles');
-            const label = copySvgBtn.querySelector('span');
-            if (label) {
-              label.textContent = '¡Copiado!';
-              setTimeout(() => { label.textContent = 'SVG'; }, 1800);
-            }
-          } else {
-            showToast('El diagrama aún no ha sido renderizado');
-          }
-          return;
-        }
-      });
+      DOM.previewInner.addEventListener('click', handlePreviewDelegatedClick);
     }
 
-    // Navegación de vistas para pantallas móviles y tablets verticales (<= 768px)
     if (DOM.btnViewSplit) DOM.btnViewSplit.addEventListener('click', () => setMobileView('split'));
     if (DOM.btnViewEditor) DOM.btnViewEditor.addEventListener('click', () => setMobileView('editor'));
     if (DOM.btnViewPreview) DOM.btnViewPreview.addEventListener('click', () => setMobileView('preview'));
   }
 
+  async function handlePreviewDelegatedClick(e) {
+    const copyCodeBtn = e.target.closest('.btn-copy-code-block');
+    if (copyCodeBtn) {
+      const wrapper = copyCodeBtn.closest('.code-block-wrapper');
+      const codeEl = wrapper ? wrapper.querySelector('pre code') : null;
+      if (codeEl) {
+        const ok = await copyTextSafely(codeEl.textContent, 'Código copiado al portapapeles');
+        if (ok) {
+          flashButtonLabel(copyCodeBtn, '¡Copiado!', 'Copiar', 'copied');
+        }
+      }
+      return;
+    }
+
+    const copyMermaidBtn = e.target.closest('.btn-copy-mermaid-source');
+    if (copyMermaidBtn) {
+      const block = copyMermaidBtn.closest('.mermaid-block');
+      const rawCode = extractMermaidCode(block);
+      if (rawCode) {
+        const ok = await copyTextSafely(rawCode, 'Sintaxis Mermaid copiada al portapapeles');
+        if (ok) flashButtonLabel(copyMermaidBtn, '¡Copiado!', 'Copiar');
+      }
+      return;
+    }
+
+    const copySvgBtn = e.target.closest('.btn-copy-mermaid-svg');
+    if (copySvgBtn) {
+      const block = copySvgBtn.closest('.mermaid-block');
+      const svgEl = block ? block.querySelector('.mermaid-output svg') : null;
+      if (svgEl) {
+        const ok = await copyTextSafely(svgEl.outerHTML, 'SVG del diagrama copiado al portapapeles');
+        if (ok) flashButtonLabel(copySvgBtn, '¡Copiado!', 'SVG');
+      } else {
+        showToast('El diagrama aún no ha sido renderizado');
+      }
+    }
+  }
+
+  function updateMobileViewButtons(activeView) {
+    if (DOM.btnViewSplit) {
+      const active = activeView === 'split';
+      DOM.btnViewSplit.classList.toggle('active', active);
+      DOM.btnViewSplit.setAttribute('aria-pressed', active ? 'true' : 'false');
+    }
+    if (DOM.btnViewEditor) {
+      const active = activeView === 'editor';
+      DOM.btnViewEditor.classList.toggle('active', active);
+      DOM.btnViewEditor.setAttribute('aria-pressed', active ? 'true' : 'false');
+    }
+    if (DOM.btnViewPreview) {
+      const active = activeView === 'preview';
+      DOM.btnViewPreview.classList.toggle('active', active);
+      DOM.btnViewPreview.setAttribute('aria-pressed', active ? 'true' : 'false');
+    }
+  }
+
   function setMobileView(view) {
     if (!DOM.panels) return;
     DOM.panels.classList.remove('view-mode-split', 'view-mode-editor', 'view-mode-preview');
-
-    if (DOM.btnViewSplit) DOM.btnViewSplit.classList.toggle('active', view === 'split');
-    if (DOM.btnViewEditor) DOM.btnViewEditor.classList.toggle('active', view === 'editor');
-    if (DOM.btnViewPreview) DOM.btnViewPreview.classList.toggle('active', view === 'preview');
+    updateMobileViewButtons(view);
 
     if (view === 'editor') {
       DOM.panels.classList.add('view-mode-editor');
       if (DOM.editor) DOM.editor.focus();
     } else if (view === 'preview') {
       DOM.panels.classList.add('view-mode-preview');
+      clearTimeout(state.debounceTimer);
       renderPreview();
     } else {
       DOM.panels.classList.add('view-mode-split');
@@ -1385,13 +1828,161 @@
     }
   }
 
+  function handleTabIndentation(e) {
+    e.preventDefault();
+    const start = DOM.editor.selectionStart;
+    const end = DOM.editor.selectionEnd;
+    const value = DOM.editor.value;
+    const isMultiLine = value.slice(start, end).includes('\n');
+
+    if (e.shiftKey || isMultiLine) {
+      const lineStart = start === 0 ? 0 : value.lastIndexOf('\n', start - 1) + 1;
+      let lineEnd = value.indexOf('\n', end);
+      if (lineEnd === -1) lineEnd = value.length;
+
+      const block = value.slice(lineStart, lineEnd);
+      const lines = block.split('\n');
+
+      let deltaStart = 0;
+      let deltaEnd = 0;
+
+      if (e.shiftKey) {
+        const modifiedLines = lines.map((l, idx) => {
+          let removed = 0;
+          if (l.startsWith('  ')) {
+            removed = 2;
+            l = l.slice(2);
+          } else if (l.startsWith(' ')) {
+            removed = 1;
+            l = l.slice(1);
+          }
+          if (idx === 0) deltaStart = -removed;
+          deltaEnd -= removed;
+          return l;
+        });
+        const newBlock = modifiedLines.join('\n');
+        const nextValue = value.slice(0, lineStart) + newBlock + value.slice(lineEnd);
+        commitEditorChange(nextValue);
+        DOM.editor.selectionStart = Math.max(lineStart, start + deltaStart);
+        DOM.editor.selectionEnd = Math.max(DOM.editor.selectionStart, end + deltaEnd);
+      } else {
+        const modifiedLines = lines.map((l, idx) => {
+          if (idx === 0) deltaStart = 2;
+          deltaEnd += 2;
+          return '  ' + l;
+        });
+        const newBlock = modifiedLines.join('\n');
+        const nextValue = value.slice(0, lineStart) + newBlock + value.slice(lineEnd);
+        commitEditorChange(nextValue);
+        DOM.editor.selectionStart = start + deltaStart;
+        DOM.editor.selectionEnd = end + deltaEnd;
+      }
+      return;
+    }
+
+    const nextValue = value.slice(0, start) + '  ' + value.slice(end);
+    commitEditorChange(nextValue);
+    DOM.editor.selectionStart = DOM.editor.selectionEnd = start + 2;
+  }
+
+  function handleEditorShortcuts(e) {
+    if (!(e.ctrlKey || e.metaKey) || e.altKey) return false;
+    const keyLower = e.key.toLowerCase();
+
+    if (keyLower === 'z' && !e.shiftKey) {
+      e.preventDefault();
+      undoChange();
+      return true;
+    }
+    if ((keyLower === 'y' && !e.shiftKey) || (keyLower === 'z' && e.shiftKey)) {
+      e.preventDefault();
+      redoChange();
+      return true;
+    }
+    if (keyLower === 'c' && e.shiftKey) {
+      e.preventDefault();
+      copyCodeToClipboard();
+      return true;
+    }
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      clearTimeout(state.debounceTimer);
+      renderPreview();
+      return true;
+    }
+    if (keyLower === 's' && !e.shiftKey) {
+      e.preventDefault();
+      downloadCurrentFile();
+      return true;
+    }
+    return false;
+  }
+
+  function handleDelimiterEditing(e) {
+    if (e.ctrlKey || e.metaKey || e.altKey) return;
+
+    if (e.key === 'Backspace') {
+      const start = DOM.editor.selectionStart;
+      const end = DOM.editor.selectionEnd;
+      if (start === end && start > 0) {
+        const prevChar = DOM.editor.value[start - 1];
+        const nextChar = DOM.editor.value[start];
+        if (AUTO_CLOSE_MAP[prevChar] === nextChar) {
+          e.preventDefault();
+          const nextValue = DOM.editor.value.slice(0, start - 1) + DOM.editor.value.slice(start + 1);
+          commitEditorChange(nextValue);
+          DOM.editor.selectionStart = DOM.editor.selectionEnd = start - 1;
+        }
+      }
+      return;
+    }
+
+    if (CLOSING_DELIMITERS && CLOSING_DELIMITERS.has(e.key)) {
+      const start = DOM.editor.selectionStart;
+      const end = DOM.editor.selectionEnd;
+      if (start === end && DOM.editor.value[start] === e.key) {
+        e.preventDefault();
+        DOM.editor.selectionStart = DOM.editor.selectionEnd = start + 1;
+        return;
+      }
+    }
+
+    if (AUTO_CLOSE_MAP[e.key]) {
+      const start = DOM.editor.selectionStart;
+      const end = DOM.editor.selectionEnd;
+
+      if (start !== end) {
+        e.preventDefault();
+        const selectedText = DOM.editor.value.slice(start, end);
+        const wrapped = e.key + selectedText + AUTO_CLOSE_MAP[e.key];
+        const nextValue = DOM.editor.value.slice(0, start) + wrapped + DOM.editor.value.slice(end);
+        commitEditorChange(nextValue);
+        DOM.editor.selectionStart = start + 1;
+        DOM.editor.selectionEnd = end + 1;
+        return;
+      }
+
+      if ((e.key === "'" || e.key === '"') && start > 0 && /[a-zA-Z0-9áéíóúñÁÉÍÓÚÑ_]/.test(DOM.editor.value[start - 1])) {
+        return;
+      }
+
+      const nextChar = DOM.editor.value[start];
+      const shouldAutoClose = nextChar === undefined || /[\s\n\r,.;:!?)\]}>]/.test(nextChar);
+      if (shouldAutoClose) {
+        e.preventDefault();
+        const closeChar = AUTO_CLOSE_MAP[e.key];
+        const nextValue = DOM.editor.value.slice(0, start) + e.key + closeChar + DOM.editor.value.slice(start);
+        commitEditorChange(nextValue);
+        DOM.editor.selectionStart = DOM.editor.selectionEnd = start + 1;
+      }
+    }
+  }
+
   function setupEditorEvents() {
     if (!DOM.editor) return;
 
     DOM.editor.addEventListener('input', () => {
-      state.buffers[state.currentMode] = DOM.editor.value;
-      pushHistoryState(DOM.editor.value);
-      schedulePreviewUpdate();
+      commitEditorChange(DOM.editor.value);
     });
 
     DOM.editor.addEventListener('scroll', () => {
@@ -1399,177 +1990,26 @@
     });
 
     DOM.editor.addEventListener('keydown', (e) => {
-      // Tabulador (Indentar / Desindentar selección o línea)
-      if (e.key === 'Tab') {
-        e.preventDefault();
-        const start = DOM.editor.selectionStart;
-        const end = DOM.editor.selectionEnd;
-        const value = DOM.editor.value;
-        const isMultiLine = value.slice(start, end).includes('\n');
-
-        if (e.shiftKey || isMultiLine) {
-          // Bloque multilínea o comando de desindentación (Shift + Tab)
-          const lineStart = value.lastIndexOf('\n', start - 1) + 1;
-          let lineEnd = value.indexOf('\n', end);
-          if (lineEnd === -1) lineEnd = value.length;
-
-          const block = value.slice(lineStart, lineEnd);
-          const lines = block.split('\n');
-
-          let deltaStart = 0;
-          let deltaEnd = 0;
-
-          if (e.shiftKey) {
-            // Desindentar (remover hasta 2 espacios iniciales por línea)
-            const modifiedLines = lines.map((l, idx) => {
-              let removed = 0;
-              if (l.startsWith('  ')) {
-                removed = 2;
-                l = l.slice(2);
-              } else if (l.startsWith(' ')) {
-                removed = 1;
-                l = l.slice(1);
-              }
-              if (idx === 0) deltaStart = -removed;
-              deltaEnd -= removed;
-              return l;
-            });
-            const newBlock = modifiedLines.join('\n');
-            DOM.editor.value = value.slice(0, lineStart) + newBlock + value.slice(lineEnd);
-            DOM.editor.selectionStart = Math.max(lineStart, start + deltaStart);
-            DOM.editor.selectionEnd = Math.max(lineStart, end + deltaEnd);
-          } else {
-            // Indentar cada línea seleccionada con 2 espacios
-            const modifiedLines = lines.map((l, idx) => {
-              if (idx === 0) deltaStart = 2;
-              deltaEnd += 2;
-              return '  ' + l;
-            });
-            const newBlock = modifiedLines.join('\n');
-            DOM.editor.value = value.slice(0, lineStart) + newBlock + value.slice(lineEnd);
-            DOM.editor.selectionStart = start + deltaStart;
-            DOM.editor.selectionEnd = end + deltaEnd;
-          }
-        } else {
-          // Inserción estándar de 2 espacios en cursor individual
-          DOM.editor.value = value.slice(0, start) + '  ' + value.slice(end);
-          DOM.editor.selectionStart = DOM.editor.selectionEnd = start + 2;
-        }
-
-        state.buffers[state.currentMode] = DOM.editor.value;
-        pushHistoryState(DOM.editor.value);
-        schedulePreviewUpdate();
+      if (e.key === 'Tab' && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        handleTabIndentation(e);
+        return;
       }
-
-      // Deshacer (Ctrl/Cmd + Z)
-      if ((e.ctrlKey || e.metaKey) && (e.key === 'z' || e.key === 'Z') && !e.shiftKey) {
-        e.preventDefault();
-        undoChange();
+      if (handleEditorShortcuts(e)) {
+        return;
       }
-
-      // Rehacer (Ctrl/Cmd + Y | Ctrl + Shift + Z)
-      if (((e.ctrlKey || e.metaKey) && (e.key === 'y' || e.key === 'Y')) ||
-          ((e.ctrlKey || e.metaKey) && e.shiftKey && (e.key === 'z' || e.key === 'Z'))) {
-        e.preventDefault();
-        redoChange();
-      }
-
-      // Copia rápida (Ctrl/Cmd + Shift + C)
-      if ((e.ctrlKey || e.metaKey) && e.shiftKey && (e.key === 'C' || e.key === 'c')) {
-        e.preventDefault();
-        copyCodeToClipboard();
-      }
-
-      // Render manual forzado (Ctrl/Cmd + Enter)
-      if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
-        e.preventDefault();
-        renderPreview();
-      }
-
-      // Guardar / Descargar archivo directamente (Ctrl/Cmd + S)
-      if ((e.ctrlKey || e.metaKey) && (e.key === 's' || e.key === 'S') && !e.shiftKey) {
-        e.preventDefault();
-        downloadCurrentFile();
-      }
-
-      // 1. Eliminación síncrona de pares vacíos con Backspace (Comportamiento IDE)
-      if (e.key === 'Backspace') {
-        const start = DOM.editor.selectionStart;
-        const end = DOM.editor.selectionEnd;
-        if (start === end && start > 0) {
-          const prevChar = DOM.editor.value[start - 1];
-          const nextChar = DOM.editor.value[start];
-          if (AUTO_CLOSE_MAP[prevChar] === nextChar) {
-            e.preventDefault();
-            DOM.editor.value = DOM.editor.value.slice(0, start - 1) + DOM.editor.value.slice(start + 1);
-            DOM.editor.selectionStart = DOM.editor.selectionEnd = start - 1;
-            state.buffers[state.currentMode] = DOM.editor.value;
-            pushHistoryState(DOM.editor.value);
-            schedulePreviewUpdate();
-            return;
-          }
-        }
-      }
-
-      // 2. Salto inteligente (overtype) de delimitadores de cierre existentes
-      if (CLOSING_DELIMITERS && CLOSING_DELIMITERS.has(e.key)) {
-        const start = DOM.editor.selectionStart;
-        const end = DOM.editor.selectionEnd;
-        if (start === end && DOM.editor.value[start] === e.key) {
-          e.preventDefault();
-          DOM.editor.selectionStart = DOM.editor.selectionEnd = start + 1;
-          return;
-        }
-      }
-
-      // 3. Auto-cierre y envoltura inteligente de delimitadores
-      if (AUTO_CLOSE_MAP[e.key]) {
-        const start = DOM.editor.selectionStart;
-        const end = DOM.editor.selectionEnd;
-
-        // Si hay texto seleccionado, envolver la selección (Comportamiento IDE)
-        if (start !== end) {
-          e.preventDefault();
-          const selectedText = DOM.editor.value.slice(start, end);
-          const wrapped = e.key + selectedText + AUTO_CLOSE_MAP[e.key];
-          DOM.editor.value = DOM.editor.value.slice(0, start) + wrapped + DOM.editor.value.slice(end);
-          DOM.editor.selectionStart = start + 1;
-          DOM.editor.selectionEnd = end + 1;
-          state.buffers[state.currentMode] = DOM.editor.value;
-          pushHistoryState(DOM.editor.value);
-          schedulePreviewUpdate();
-          return;
-        }
-
-        // Si es una comilla precedida por una letra o número (p. ej. don't, d'un), no auto-cerrar
-        if ((e.key === "'" || e.key === '"') && start > 0 && /[a-zA-Z0-9]/.test(DOM.editor.value[start - 1])) {
-          return;
-        }
-
-        // Inserción síncrona si el siguiente carácter es espacio, salto o puntuación de cierre
-        const nextChar = DOM.editor.value[start];
-        const shouldAutoClose = nextChar === undefined || /[\s\n\r,.;:!?)\]}>]/.test(nextChar);
-
-        if (shouldAutoClose) {
-          e.preventDefault();
-          const closeChar = AUTO_CLOSE_MAP[e.key];
-          const before = DOM.editor.value.slice(0, start);
-          const after = DOM.editor.value.slice(start);
-          DOM.editor.value = before + e.key + closeChar + after;
-          DOM.editor.selectionStart = DOM.editor.selectionEnd = start + 1;
-          state.buffers[state.currentMode] = DOM.editor.value;
-          pushHistoryState(DOM.editor.value);
-          schedulePreviewUpdate();
-          return;
-        }
-      }
+      handleDelimiterEditing(e);
     });
   }
 
   function setupDragAndDropEvents() {
     if (!DOM.editorWrap || !DOM.dropOverlay) return;
 
+    const eventHasFiles = (e) => {
+      return Boolean(e.dataTransfer && e.dataTransfer.types && Array.from(e.dataTransfer.types).includes('Files'));
+    };
+
     DOM.editorWrap.addEventListener('dragover', (e) => {
+      if (!eventHasFiles(e)) return;
       e.preventDefault();
       DOM.dropOverlay.classList.add('active');
     });
@@ -1581,10 +2021,25 @@
     });
 
     DOM.editorWrap.addEventListener('drop', (e) => {
+      if (!eventHasFiles(e)) return;
       e.preventDefault();
       DOM.dropOverlay.classList.remove('active');
       if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files.length > 0) {
         loadFileContent(e.dataTransfer.files[0]);
+      }
+    });
+
+    // Evitar navegación accidental si se suelta un archivo fuera del editor
+    document.addEventListener('dragover', (e) => {
+      if (!DOM.editorWrap.contains(e.target) && eventHasFiles(e)) {
+        e.preventDefault();
+      }
+    });
+
+    document.addEventListener('drop', (e) => {
+      if (!DOM.editorWrap.contains(e.target) && eventHasFiles(e)) {
+        e.preventDefault();
+        DOM.dropOverlay.classList.remove('active');
       }
     });
   }
@@ -1592,78 +2047,140 @@
   function setupResizerEvents() {
     if (!DOM.resizer || !DOM.panels) return;
 
-    const isVerticalStack = () => window.innerWidth <= 768;
+    const isVerticalStack = () => window.innerWidth <= CONFIG.MOBILE_BREAKPOINT_PX;
+    let dragAnimationFrame = null;
+    let pendingCoords = null;
+    let cachedRect = null;
+    let cachedTotalSize = 0;
+    let wasMobileBreakpoint = isVerticalStack();
 
-    const startResize = () => {
-      state.isResizing = true;
-      DOM.resizer.classList.add('dragging');
-      document.body.style.userSelect = 'none';
-      document.body.style.cursor = isVerticalStack() ? 'row-resize' : 'col-resize';
+    const syncResizerAriaOrientation = () => {
+      if (!DOM.resizer) return;
+      DOM.resizer.setAttribute('aria-orientation', isVerticalStack() ? 'horizontal' : 'vertical');
     };
 
-    const doResize = (clientX, clientY) => {
-      if (!state.isResizing) return;
-      const containerRect = DOM.panels.getBoundingClientRect();
+    const getResizerThickness = (isVert) => {
+      const measured = isVert ? DOM.resizer.offsetHeight : DOM.resizer.offsetWidth;
+      if (measured > 0) return measured;
+      return isVert ? CONFIG.RESIZER_FALLBACK_HEIGHT_PX : CONFIG.RESIZER_FALLBACK_WIDTH_PX;
+    };
 
-      if (!isVerticalStack()) {
-        const percentage = Math.min(Math.max((clientX - containerRect.left) / (containerRect.width - 7), 0.15), 0.85);
-        if (DOM.leftPanel) {
-          DOM.leftPanel.style.flex = 'none';
-          DOM.leftPanel.style.width = `${percentage * (containerRect.width - 7)}px`;
+    const applySplitRatio = (percentage, isVert) => {
+      const clamped = Math.min(Math.max(percentage, CONFIG.RESIZE_MIN_RATIO), CONFIG.RESIZE_MAX_RATIO);
+      const pctStr = `${(clamped * 100).toFixed(2)}%`;
+
+      if (DOM.leftPanel) {
+        DOM.leftPanel.style.flex = `0 0 ${pctStr}`;
+        if (!isVert) {
+          DOM.leftPanel.style.width = pctStr;
+          DOM.leftPanel.style.height = '';
+        } else {
+          DOM.leftPanel.style.height = pctStr;
+          DOM.leftPanel.style.width = '';
         }
-        if (DOM.rightPanel) DOM.rightPanel.style.flex = '1';
-      } else {
-        const percentage = Math.min(Math.max((clientY - containerRect.top) / (containerRect.height - 7), 0.15), 0.85);
-        if (DOM.leftPanel) {
-          DOM.leftPanel.style.flex = 'none';
-          DOM.leftPanel.style.height = `${percentage * (containerRect.height - 7)}px`;
-        }
-        if (DOM.rightPanel) DOM.rightPanel.style.flex = '1';
+      }
+      if (DOM.rightPanel) DOM.rightPanel.style.flex = '1';
+      DOM.resizer.setAttribute('aria-valuenow', String(Math.round(clamped * 100)));
+    };
+
+    const resetSplitInlineStyles = () => {
+      if (DOM.leftPanel) {
+        DOM.leftPanel.style.flex = '';
+        DOM.leftPanel.style.width = '';
+        DOM.leftPanel.style.height = '';
+      }
+      if (DOM.rightPanel) DOM.rightPanel.style.flex = '';
+      DOM.resizer.setAttribute('aria-valuenow', '50');
+    };
+
+    const performResizeFrame = () => {
+      dragAnimationFrame = null;
+      if (!state.isResizing || !pendingCoords || !cachedRect || cachedTotalSize <= 0) return;
+      const isVert = isVerticalStack();
+      const offset = isVert
+        ? (pendingCoords.y - cachedRect.top)
+        : (pendingCoords.x - cachedRect.left);
+      applySplitRatio(offset / cachedTotalSize, isVert);
+    };
+
+    const scheduleResizeFrame = (clientX, clientY) => {
+      if (!state.isResizing) return;
+      pendingCoords = { x: clientX, y: clientY };
+      if (!dragAnimationFrame) {
+        dragAnimationFrame = requestAnimationFrame(performResizeFrame);
+      }
+    };
+
+    const onMouseMove = (e) => scheduleResizeFrame(e.clientX, e.clientY);
+    const onTouchMove = (e) => {
+      if (!state.isResizing) return;
+      if (e.touches && e.touches.length > 0) {
+        if (e.cancelable) e.preventDefault();
+        scheduleResizeFrame(e.touches[0].clientX, e.touches[0].clientY);
       }
     };
 
     const stopResize = () => {
       if (!state.isResizing) return;
       state.isResizing = false;
+      pendingCoords = null;
+      if (dragAnimationFrame) {
+        cancelAnimationFrame(dragAnimationFrame);
+        dragAnimationFrame = null;
+      }
       DOM.resizer.classList.remove('dragging');
       document.body.style.userSelect = '';
       document.body.style.cursor = '';
+
+      document.removeEventListener('mousemove', onMouseMove);
+      document.removeEventListener('mouseup', stopResize);
+      document.removeEventListener('touchmove', onTouchMove);
+      document.removeEventListener('touchend', stopResize);
+      document.removeEventListener('touchcancel', stopResize);
+    };
+
+    const startResize = () => {
+      if (state.isResizing) return;
+      const isVert = isVerticalStack();
+      cachedRect = DOM.panels.getBoundingClientRect();
+      const thickness = getResizerThickness(isVert);
+      cachedTotalSize = (isVert ? cachedRect.height : cachedRect.width) - thickness;
+      if (cachedTotalSize <= 0) return;
+
+      state.isResizing = true;
+      DOM.resizer.classList.add('dragging');
+      document.body.style.userSelect = 'none';
+      document.body.style.cursor = isVert ? 'row-resize' : 'col-resize';
+
+      document.addEventListener('mousemove', onMouseMove);
+      document.addEventListener('mouseup', stopResize);
+      document.addEventListener('touchmove', onTouchMove, { passive: false });
+      document.addEventListener('touchend', stopResize);
+      document.addEventListener('touchcancel', stopResize);
     };
 
     DOM.resizer.addEventListener('mousedown', startResize);
-    document.addEventListener('mousemove', (e) => doResize(e.clientX, e.clientY));
-    document.addEventListener('mouseup', stopResize);
-
     DOM.resizer.addEventListener('touchstart', (e) => {
       if (e.touches && e.touches.length > 0) startResize();
     }, { passive: true });
 
-    document.addEventListener('touchmove', (e) => {
-      if (!state.isResizing) return;
-      if (e.touches && e.touches.length > 0) {
-        if (e.cancelable) e.preventDefault();
-        doResize(e.touches[0].clientX, e.touches[0].clientY);
-      }
-    }, { passive: false });
-
-    document.addEventListener('touchend', stopResize);
-
-    // Control accesible de redimensionamiento por teclado (Patrón Separator WCAG 2.1)
     DOM.resizer.addEventListener('keydown', (e) => {
       if (!DOM.leftPanel || !DOM.rightPanel) return;
-      const step = 0.04;
       const containerRect = DOM.panels.getBoundingClientRect();
       const isVert = isVerticalStack();
+      const thickness = getResizerThickness(isVert);
+      const totalSize = (isVert ? containerRect.height : containerRect.width) - thickness;
+      if (totalSize <= 0) return;
+
       const currentSize = isVert ? DOM.leftPanel.offsetHeight : DOM.leftPanel.offsetWidth;
-      const totalSize = isVert ? (containerRect.height - 7) : (containerRect.width - 7);
       let percentage = currentSize / totalSize;
 
       if (e.key === 'ArrowLeft' || e.key === 'ArrowUp') {
         e.preventDefault();
-        percentage = Math.max(0.15, percentage - step);
+        percentage -= CONFIG.RESIZE_STEP_RATIO;
       } else if (e.key === 'ArrowRight' || e.key === 'ArrowDown') {
         e.preventDefault();
-        percentage = Math.min(0.85, percentage + step);
+        percentage += CONFIG.RESIZE_STEP_RATIO;
       } else if (e.key === 'Home') {
         e.preventDefault();
         percentage = 0.50;
@@ -1671,80 +2188,79 @@
         return;
       }
 
-      DOM.leftPanel.style.flex = 'none';
-      if (!isVert) {
-        DOM.leftPanel.style.width = `${percentage * totalSize}px`;
-      } else {
-        DOM.leftPanel.style.height = `${percentage * totalSize}px`;
-      }
-      DOM.rightPanel.style.flex = '1';
+      applySplitRatio(percentage, isVert);
     });
 
-    // Si el usuario cambia de orientación o expande la pantalla a escritorio (> 768px), restablecer vista dividida
+    syncResizerAriaOrientation();
+
     let resizeTimer = null;
     window.addEventListener('resize', () => {
       clearTimeout(resizeTimer);
       resizeTimer = setTimeout(() => {
-        if (window.innerWidth > 768 && DOM.panels) {
+        const isNowMobile = isVerticalStack();
+        syncResizerAriaOrientation();
+
+        if (isNowMobile !== wasMobileBreakpoint) {
+          resetSplitInlineStyles();
+          wasMobileBreakpoint = isNowMobile;
+        }
+
+        if (!isNowMobile && DOM.panels) {
           DOM.panels.classList.remove('view-mode-editor', 'view-mode-preview');
           DOM.panels.classList.add('view-mode-split');
-          if (DOM.btnViewSplit) DOM.btnViewSplit.classList.add('active');
-          if (DOM.btnViewEditor) DOM.btnViewEditor.classList.remove('active');
-          if (DOM.btnViewPreview) DOM.btnViewPreview.classList.remove('active');
+          updateMobileViewButtons('split');
         }
-        if (window.innerWidth > 1024) {
+        if (window.innerWidth > CONFIG.TABLET_BREAKPOINT_PX) {
           closeAllZoomPopovers();
         }
-      }, 100);
+      }, CONFIG.RESIZE_DEBOUNCE_MS);
     });
   }
 
-  // --- 10. Control Ergonómico de Zoom y Escala (Rueda y Atajos) ---
+  // --- 10. Control Ergonómico de Zoom y Escala ---
+
   function setupZoomEvents() {
     let wheelAccumulator = 0;
     let wheelResetTimer = null;
-    const WHEEL_THRESHOLD = 36;
 
-    // Interceptar Ctrl + Rueda del mouse (ajuste exclusivo por mouse sin alterar zoom del navegador)
+    const isLeftPanelTarget = (el) => Boolean(el && (el === DOM.editor || (DOM.leftPanel && DOM.leftPanel.contains(el))));
+    const isRightPanelTarget = (el) => Boolean(el && DOM.rightPanel && DOM.rightPanel.contains(el));
+
     window.addEventListener('wheel', (e) => {
-      if (e.ctrlKey || e.metaKey) {
+      if (isWorkspaceBlocked()) return;
+      if ((e.ctrlKey || e.metaKey) && !e.altKey) {
         e.preventDefault();
         wheelAccumulator += e.deltaY;
         clearTimeout(wheelResetTimer);
-        wheelResetTimer = setTimeout(() => { wheelAccumulator = 0; }, 180);
+        wheelResetTimer = setTimeout(() => { wheelAccumulator = 0; }, CONFIG.WHEEL_RESET_MS);
 
-        if (Math.abs(wheelAccumulator) >= WHEEL_THRESHOLD) {
+        if (Math.abs(wheelAccumulator) >= CONFIG.WHEEL_THRESHOLD) {
           const delta = wheelAccumulator < 0 ? 1 : -1;
           wheelAccumulator = 0;
 
-          if (DOM.rightPanel && DOM.rightPanel.contains(e.target)) {
+          if (isRightPanelTarget(e.target)) {
             changePreviewZoom(delta);
-          } else if (DOM.leftPanel && DOM.leftPanel.contains(e.target)) {
+          } else if (isLeftPanelTarget(e.target)) {
             changeFontSize(delta);
+          } else if (e.clientX > window.innerWidth / 2) {
+            changePreviewZoom(delta);
           } else {
-            if (e.clientX > window.innerWidth / 2) {
-              changePreviewZoom(delta);
-            } else {
-              changeFontSize(delta);
-            }
+            changeFontSize(delta);
           }
         }
       }
     }, { passive: false });
 
-    // 2. Gesto Táctil de Pellizco (Pinch-to-Zoom con 2 dedos en Móviles y Tablets)
     let pinchStartDist = null;
     let pinchDeltaAccumulator = 0;
-    const PINCH_THRESHOLD = 20;
 
-    const calcTouchDistance = (touches) => {
-      return Math.hypot(
-        touches[0].clientX - touches[1].clientX,
-        touches[0].clientY - touches[1].clientY
-      );
-    };
+    const calcTouchDistance = (touches) => Math.hypot(
+      touches[0].clientX - touches[1].clientX,
+      touches[0].clientY - touches[1].clientY
+    );
 
     const handlePinchStart = (e) => {
+      if (isWorkspaceBlocked()) return;
       if (e.touches && e.touches.length === 2) {
         pinchStartDist = calcTouchDistance(e.touches);
         pinchDeltaAccumulator = 0;
@@ -1752,21 +2268,18 @@
     };
 
     const handlePinchMove = (e, isPreview) => {
+      if (isWorkspaceBlocked()) return;
       if (e.touches && e.touches.length === 2 && pinchStartDist !== null) {
         if (e.cancelable) e.preventDefault();
         const currentDist = calcTouchDistance(e.touches);
-        const diff = currentDist - pinchStartDist;
-        pinchDeltaAccumulator += diff;
+        pinchDeltaAccumulator += (currentDist - pinchStartDist);
         pinchStartDist = currentDist;
 
-        if (Math.abs(pinchDeltaAccumulator) >= PINCH_THRESHOLD) {
+        if (Math.abs(pinchDeltaAccumulator) >= CONFIG.PINCH_THRESHOLD) {
           const delta = pinchDeltaAccumulator > 0 ? 1 : -1;
           pinchDeltaAccumulator = 0;
-          if (isPreview) {
-            changePreviewZoom(delta);
-          } else {
-            changeFontSize(delta);
-          }
+          if (isPreview) changePreviewZoom(delta);
+          else changeFontSize(delta);
         }
       }
     };
@@ -1776,47 +2289,36 @@
       pinchDeltaAccumulator = 0;
     };
 
-    if (DOM.leftPanel) {
-      DOM.leftPanel.addEventListener('touchstart', handlePinchStart, { passive: true });
-      DOM.leftPanel.addEventListener('touchmove', (e) => handlePinchMove(e, false), { passive: false });
-      DOM.leftPanel.addEventListener('touchend', handlePinchEnd, { passive: true });
-      DOM.leftPanel.addEventListener('touchcancel', handlePinchEnd, { passive: true });
-    }
+    const bindPinchEvents = (panel, isPreview) => {
+      if (!panel) return;
+      panel.addEventListener('touchstart', handlePinchStart, { passive: true });
+      panel.addEventListener('touchmove', (e) => handlePinchMove(e, isPreview), { passive: false });
+      panel.addEventListener('touchend', handlePinchEnd, { passive: true });
+      panel.addEventListener('touchcancel', handlePinchEnd, { passive: true });
+    };
 
-    if (DOM.rightPanel) {
-      DOM.rightPanel.addEventListener('touchstart', handlePinchStart, { passive: true });
-      DOM.rightPanel.addEventListener('touchmove', (e) => handlePinchMove(e, true), { passive: false });
-      DOM.rightPanel.addEventListener('touchend', handlePinchEnd, { passive: true });
-      DOM.rightPanel.addEventListener('touchcancel', handlePinchEnd, { passive: true });
-    }
+    bindPinchEvents(DOM.leftPanel, false);
+    bindPinchEvents(DOM.rightPanel, true);
 
-    // 3. Atajos de teclado para Zoom: Ctrl + '+' / Ctrl + '-' / Ctrl + '0'
     window.addEventListener('keydown', (e) => {
-      if (e.ctrlKey || e.metaKey) {
-        if (e.key === '+' || e.key === '=' || e.code === 'NumpadAdd') {
-          e.preventDefault();
-          if (document.activeElement && (document.activeElement === DOM.editor || (DOM.leftPanel && DOM.leftPanel.contains(document.activeElement)))) {
-            changeFontSize(1);
-          } else {
-            changePreviewZoom(1);
-          }
-        } else if (e.key === '-' || e.key === '_' || e.code === 'NumpadSubtract') {
-          e.preventDefault();
-          if (document.activeElement && (document.activeElement === DOM.editor || (DOM.leftPanel && DOM.leftPanel.contains(document.activeElement)))) {
-            changeFontSize(-1);
-          } else {
-            changePreviewZoom(-1);
-          }
-        } else if (e.key === '0' || e.code === 'Numpad0') {
-          e.preventDefault();
-          resetZoom();
-        }
-      }
-    });
+      if (isWorkspaceBlocked()) return;
+      if (!(e.ctrlKey || e.metaKey) || e.altKey) return;
 
-    // 4. Atajo global para alternar pantalla completa de la vista previa: Ctrl/Cmd + Shift + F
-    window.addEventListener('keydown', (e) => {
-      if ((e.ctrlKey || e.metaKey) && e.shiftKey && (e.key === 'F' || e.key === 'f')) {
+      const activeEl = document.activeElement;
+      if (e.key === '+' || e.key === '=' || e.code === 'NumpadAdd') {
+        e.preventDefault();
+        if (isLeftPanelTarget(activeEl)) changeFontSize(1);
+        else changePreviewZoom(1);
+      } else if (e.key === '-' || e.key === '_' || e.code === 'NumpadSubtract') {
+        e.preventDefault();
+        if (isLeftPanelTarget(activeEl)) changeFontSize(-1);
+        else changePreviewZoom(-1);
+      } else if ((e.key === '0' || e.code === 'Numpad0') && !e.shiftKey) {
+        e.preventDefault();
+        if (isLeftPanelTarget(activeEl)) resetEditorFont();
+        else if (isRightPanelTarget(activeEl)) resetPreviewZoom();
+        else resetZoom();
+      } else if (e.shiftKey && e.key.toLowerCase() === 'f') {
         e.preventDefault();
         togglePreviewFullscreen();
       }
@@ -1824,6 +2326,7 @@
   }
 
   // --- 10.1 Modo Pantalla Completa en Ventana (Zen Reading Focus) ---
+
   function togglePreviewFullscreen(forceState = null) {
     const nextState = forceState !== null ? Boolean(forceState) : !state.isPreviewFullscreen;
     if (state.isPreviewFullscreen === nextState) return;
@@ -1845,18 +2348,13 @@
         : 'Pantalla completa en ventana');
     }
 
-    if (DOM.iconFullscreenState) {
-      const iconHref = state.isPreviewFullscreen ? '#icon-minimize' : '#icon-maximize';
-      DOM.iconFullscreenState.innerHTML = `<use href="${iconHref}"></use>`;
-    }
+    setSvgUseHref(DOM.iconFullscreenState, state.isPreviewFullscreen ? '#icon-minimize' : '#icon-maximize');
 
     if (DOM.labelFullscreenPreview) {
       DOM.labelFullscreenPreview.textContent = state.isPreviewFullscreen ? 'Restaurar' : 'Maximizar';
     }
 
-    // Notificar redimensionamiento y refrescar diagramas Mermaid si existen
-    window.dispatchEvent(new Event('resize'));
-    if (typeof renderMermaidDiagrams === 'function') {
+    if (state.currentMode === 'markdown') {
       renderMermaidDiagrams();
     }
 
@@ -1867,6 +2365,57 @@
   }
 
   // --- 11. Inicialización y Ciclo de Vida ---
+
+  function refreshMoodleLintAfterLateMath() {
+    if (state.currentMode !== 'moodle' || !DOM.editor || !DOM.previewInner) return;
+    if (window.Linter && typeof window.Linter.inspectCriticalErrors === 'function') {
+      const err = window.Linter.inspectCriticalErrors(DOM.editor.value || '', DOM.previewInner);
+      state.currentError = err;
+      setRenderStatus(err ? 'error' : 'ok', err);
+      updateLineNumbers(err ? err.line : null);
+    }
+  }
+
+  function pollDeferredKatexIfNeeded() {
+    if (typeof window.renderMathInElement === 'function') return;
+    state.missingLibsAtBoot.katex = true;
+
+    let attempts = 0;
+    state.katexPollTimer = setInterval(() => {
+      attempts++;
+      if (typeof window.renderMathInElement === 'function') {
+        clearInterval(state.katexPollTimer);
+        state.katexPollTimer = null;
+        state.missingLibsAtBoot.katex = false;
+        if (!state.isHubVisible) {
+          renderMathExpressions();
+          refreshMoodleLintAfterLateMath();
+        }
+      } else if (attempts >= CONFIG.CDN_POLL_MAX_ATTEMPTS) {
+        clearInterval(state.katexPollTimer);
+        state.katexPollTimer = null;
+      }
+    }, CONFIG.CDN_POLL_INTERVAL_MS);
+  }
+
+  function reconcileLateExternalLibs() {
+    if (state.isHubVisible) return;
+
+    if (state.missingLibsAtBoot.katex && typeof window.renderMathInElement === 'function') {
+      state.missingLibsAtBoot.katex = false;
+      renderMathExpressions();
+      refreshMoodleLintAfterLateMath();
+    }
+    if (state.missingLibsAtBoot.prism && window.Prism) {
+      state.missingLibsAtBoot.prism = false;
+      highlightCodeBlocks();
+    }
+    if (state.missingLibsAtBoot.mermaid && window.mermaid && state.currentMode === 'markdown') {
+      state.missingLibsAtBoot.mermaid = false;
+      renderMermaidDiagrams();
+    }
+  }
+
   function initApp() {
     if (state.isInitialized) return;
     state.isInitialized = true;
@@ -1880,29 +2429,25 @@
     setupZoomEvents();
     setupRickrollEasterEgg();
 
-    // Cargar preferencia de tema visual protegida
-    const savedTheme = SafeStorage.get('suite_preview_theme');
-    if (savedTheme === 'dark') {
-      applyTheme(true);
-    }
+    const savedTheme = SafeStorage.get(CONFIG.THEME_STORAGE_KEY);
+    applyTheme(savedTheme === 'dark', { persist: false });
 
-    // Configuración inicial de contenido, escala tipográfica y zoom
     if (DOM.editor) DOM.editor.value = state.buffers[state.currentMode] || '';
-    if (DOM.editor) DOM.editor.style.fontSize = `${state.fontSize}px`;
-    if (DOM.previewCard) DOM.previewCard.style.zoom = `${state.previewZoom}%`;
-    if (DOM.labelFontSize) DOM.labelFontSize.textContent = `${state.fontSize}px`;
-    if (DOM.labelPreviewZoom) DOM.labelPreviewZoom.textContent = `${state.previewZoom}%`;
+    applyEditorFontSize(state.fontSize, { pulse: false });
+    applyPreviewZoom(state.previewZoom, { pulse: false });
+
     if (CONFIG.VERSION) {
-      document.querySelectorAll('.version-badge, .modal-footer-version').forEach(el => {
+      document.querySelectorAll('.version-badge, .modal-footer-version').forEach((el) => {
         el.textContent = `v${CONFIG.VERSION}`;
         el.title = `v${CONFIG.VERSION}`;
       });
     }
-    updateLineNumbers();
+
+    updateLineNumbers(null);
     updateContentStatistics();
     updateUndoButtonState();
+    updateMobileViewButtons('split');
 
-    // Enrutamiento por hash inicial
     const hash = window.location.hash.toLowerCase();
     if (hash === '#moodle' || hash === '#markdown') {
       selectMode(hash === '#markdown' ? 'markdown' : 'moodle');
@@ -1912,7 +2457,6 @@
       renderPreview();
     }
 
-    // Escucha de navegación por historial del navegador (Atrás / Adelante)
     window.addEventListener('hashchange', () => {
       const currentHash = window.location.hash.toLowerCase();
       if (currentHash === '#moodle') {
@@ -1924,48 +2468,21 @@
       }
     });
 
-    // Disparadores directos desde scripts CDN
-    window.__onKaTeXReady = () => renderPreview();
-    window.__onMermaidReady = () => {
-      if (state.currentMode === 'markdown') {
-        renderMermaidDiagrams();
-      }
-    };
-    window.__onPrismReady = () => {
-      if (window.Prism) {
-        if (window.Prism.plugins && window.Prism.plugins.autoloader) {
-          window.Prism.plugins.autoloader.languages_path = 'https://cdn.jsdelivr.net/npm/prismjs@1.29.0/components/';
-        }
-        if (DOM.previewInner) {
-          try { Prism.highlightAllUnder(DOM.previewInner); } catch {}
-        }
-      }
-    };
-
-    // Sondeo de alta frecuencia para KaTeX si se cargó asíncronamente
-    if (typeof renderMathInElement !== 'function') {
-      let attempts = 0;
-      const timer = setInterval(() => {
-        attempts++;
-        if (typeof renderMathInElement === 'function') {
-          clearInterval(timer);
-          renderPreview();
-        } else if (attempts > 100) {
-          clearInterval(timer);
-        }
-      }, 25);
-    }
-
-    window.addEventListener('load', () => renderPreview());
+    pollDeferredKatexIfNeeded();
+    window.addEventListener('load', reconcileLateExternalLibs, { once: true });
   }
 
-  // Captura global de errores no controlados para telemetría limpia
   window.addEventListener('error', (event) => {
     console.warn('[AcademicSuite] Error no crítico capturado en ventana:', event.message);
   });
 
-  document.addEventListener('DOMContentLoaded', initApp);
-  if (document.readyState === 'interactive' || document.readyState === 'complete') {
+  window.addEventListener('unhandledrejection', (event) => {
+    console.warn('[AcademicSuite] Promesa rechazada no controlada:', event.reason);
+  });
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', initApp, { once: true });
+  } else {
     initApp();
   }
 })();

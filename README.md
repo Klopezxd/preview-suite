@@ -5,7 +5,7 @@
 [![Despliegue Vercel](https://img.shields.io/badge/Vercel-Producci%C3%B3n-000000?style=for-the-badge&logo=vercel&logoColor=white)](https://preview-suite.vercel.app)
 [![Despliegue GitHub Pages](https://img.shields.io/badge/GitHub%20Pages-Activo-22c55e?style=for-the-badge&logo=github)](https://klopezxd.github.io/preview-suite/)
 [![KaTeX](https://img.shields.io/badge/KaTeX-0.16.11-00d084?style=for-the-badge&logo=latex&logoColor=white)](https://katex.org/)
-[![Mermaid.js](https://img.shields.io/badge/Mermaid.js-10.9-ff3670?style=for-the-badge)](https://mermaid.js.org/)
+[![Mermaid.js](https://img.shields.io/badge/Mermaid.js-10.9.8-ff3670?style=for-the-badge)](https://mermaid.js.org/)
 [![DOMPurify](https://img.shields.io/badge/DOMPurify-3.1.6-00D4FF?style=for-the-badge)](https://github.com/cure53/DOMPurify)
 [![Prism.js](https://img.shields.io/badge/Prism.js-1.29.0-blueviolet?style=for-the-badge)](https://prismjs.com/)
 [![Marked.js](https://img.shields.io/badge/Marked.js-12.0.2-ef4444?style=for-the-badge&logo=markdown&logoColor=white)](https://marked.js.org/)
@@ -179,6 +179,7 @@ preview-suite/
 │   ├── markdown.js       # Transpilador Markdown con protección LaTeX y fallback
 │   └── app.js            # Controlador central, router, SafeStorage y eventos
 ├── index.html            # Estructura limpia HTML5
+├── surprise.html         # Reproductor aislado para Easter Egg
 ├── .editorconfig         # Consistencia de formato (2 espacios, LF, UTF-8)
 ├── .gitignore            # Exclusión de temporales y notas privadas
 ├── .nojekyll             # Bypass de Jekyll para GitHub Pages
@@ -217,7 +218,7 @@ La suite está diseñada para funcionar inmediatamente sin requerir entornos Nod
 
 ## 📜 Historial de Cambios (Changelog)
 
-Consulta el archivo [CHANGELOG.md](CHANGELOG.md) para revisar en detalle la evolución completa del software, desde el prototipo inicial en MathJax hasta la versión actual v3.2.1.
+Consulta el archivo [CHANGELOG.md](CHANGELOG.md) para revisar en detalle la evolución completa del software, desde el prototipo inicial en MathJax hasta la versión actual v3.2.5.
 
 ---
 
