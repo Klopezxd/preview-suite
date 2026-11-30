@@ -4,7 +4,7 @@
  * Soporte integral para Diagramas Mermaid, Alertas GFM (Callouts), Tablas responsivas,
  * Listas de verificación (Task Lists), Bloques de código con copiado rápido y Notas al pie.
  * @module markdown
- * @version 3.2.5
+ * @version 3.2.6
  */
 (() => {
   'use strict';
@@ -1493,7 +1493,7 @@
   function compileToMoodleHtml(markdownText, previewContainer = null) {
     if (typeof markdownText !== 'string' || !markdownText.trim()) return '';
     try {
-      const appVersion = (globalScope.APP_CONFIG && globalScope.APP_CONFIG.CONFIG && globalScope.APP_CONFIG.CONFIG.VERSION) || '3.2.5';
+      const appVersion = (globalScope.APP_CONFIG && globalScope.APP_CONFIG.CONFIG && globalScope.APP_CONFIG.CONFIG.VERSION) || '3.2.6';
       const compiledRaw = parseMarkdown(markdownText);
 
       // Política Fail-Closed: exigir DOMPurify antes de construir o exportar HTML

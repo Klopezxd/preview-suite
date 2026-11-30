@@ -3,7 +3,7 @@
  * Arquitectura endurecida frente a XSS, fallos de CDN, condiciones de carrera,
  * restricciones de almacenamiento y fugas de memoria.
  * @module app
- * @version 3.2.5
+ * @version 3.2.6
  */
 (() => {
   'use strict';

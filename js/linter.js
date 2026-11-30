@@ -3,7 +3,7 @@
  * Escáner secuencial con contexto HTML/código, paridad de escapes LaTeX,
  * soporte de etiquetas multilínea y protección contra textos masivos.
  * @module linter
- * @version 3.2.5
+ * @version 3.2.6
  */
 (() => {
   'use strict';

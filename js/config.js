@@ -1,13 +1,13 @@
 /**
  * Configuración global del sistema y plantillas académicas iniciales.
  * @module config
- * @version 3.2.5
+ * @version 3.2.6
  */
 (() => {
   'use strict';
 
   const CONFIG = {
-    VERSION: '3.2.5',
+    VERSION: '3.2.6',
     FONT_SIZE_MIN: 10,
     FONT_SIZE_MAX: 26,
     DEFAULT_FONT_SIZE: 14,
