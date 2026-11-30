@@ -354,6 +354,26 @@
     }
   }
 
+  /**
+   * Restablece el cursor y el desplazamiento al inicio del documento (línea 1, col 1).
+   */
+  function resetEditorScrollToTop({ resetSelection = true, resetPreview = true } = {}) {
+    if (DOM.editor) {
+      if (resetSelection && typeof DOM.editor.setSelectionRange === 'function') {
+        try { DOM.editor.setSelectionRange(0, 0); } catch (_) {}
+      }
+      DOM.editor.scrollTop = 0;
+      DOM.editor.scrollLeft = 0;
+    }
+    if (DOM.lineNumbers) {
+      DOM.lineNumbers.scrollTop = 0;
+    }
+    if (resetPreview && DOM.previewWrap) {
+      DOM.previewWrap.scrollTop = 0;
+      DOM.previewWrap.scrollLeft = 0;
+    }
+  }
+
   function showHub() {
     if (state.isPreviewFullscreen) {
       togglePreviewFullscreen(false);
@@ -402,7 +422,16 @@
     updateModeUI();
     if (DOM.editor) {
       DOM.editor.value = state.buffers[mode] !== undefined ? state.buffers[mode] : '';
-      DOM.editor.focus();
+      resetEditorScrollToTop();
+      try {
+        DOM.editor.focus({ preventScroll: true });
+      } catch (_) {
+        DOM.editor.focus();
+      }
+      resetEditorScrollToTop({ resetSelection: false });
+      if (typeof window.requestAnimationFrame === 'function') {
+        window.requestAnimationFrame(() => resetEditorScrollToTop({ resetSelection: false }));
+      }
     }
     updateLineNumbers(null);
     syncLineNumbersScroll();
@@ -1489,6 +1518,7 @@
 
     pushHistoryState(DOM.editor.value, true);
     commitEditorChange(defaultText, { immediate: true });
+    resetEditorScrollToTop();
     showToast('Plantilla restablecida');
   }
 
@@ -2638,7 +2668,10 @@
     const savedTheme = SafeStorage.get(cfg('THEME_STORAGE_KEY', 'suite_preview_theme'));
     applyTheme(savedTheme === 'dark', { persist: false });
 
-    if (DOM.editor) DOM.editor.value = state.buffers[state.currentMode] || '';
+    if (DOM.editor) {
+      DOM.editor.value = state.buffers[state.currentMode] || '';
+      resetEditorScrollToTop();
+    }
     applyEditorFontSize(state.fontSize, { pulse: false });
     applyPreviewZoom(state.previewZoom, { pulse: false });
 
