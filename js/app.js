@@ -1726,7 +1726,7 @@
       cleanupReturnListeners();
       let popupRef = null;
       try {
-        popupRef = window.open('surprise.html', '_blank', 'noopener,noreferrer');
+        popupRef = window.open('surprise.html', '_blank');
       } catch (err) {
         console.warn('[Rickroll] Error al intentar abrir sorpresa:', err);
       }
