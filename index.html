@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' https://cdn.jsdelivr.net; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com https://cdn.jsdelivr.net; font-src 'self' https://fonts.gstatic.com https://cdn.jsdelivr.net data:; img-src 'self' data: blob: https:; connect-src 'self' https://cdn.jsdelivr.net; base-uri 'self'; object-src 'none';">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' https://cdn.jsdelivr.net/npm/ https://cdn.jsdelivr.net/combine/npm/prismjs@1.29.0/; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com https://cdn.jsdelivr.net; font-src 'self' https://fonts.gstatic.com https://cdn.jsdelivr.net data:; img-src 'self' data: blob: https:; connect-src 'self' https://cdn.jsdelivr.net; base-uri 'self'; form-action 'none'; object-src 'none';">
   <title>Previsualizador Moodle & Markdown | Entorno de Redacción y Validación</title>
 
   <!-- Favicon SVG (Aurora Boreal Nórdica) -->
@@ -134,7 +134,7 @@
     </p>
   </header>
 
-  <div class="hub-cards-grid">
+  <main class="hub-cards-grid" aria-label="Selector de modo de trabajo">
 
     <!-- Tarjeta 1: Modo Moodle -->
     <article class="hub-card hub-card-moodle">
@@ -174,7 +174,7 @@
       </button>
     </article>
 
-  </div>
+  </main>
 
   <footer class="hub-footer">
     <p>Previsualizador Moodle & Markdown · Klever López</p>
@@ -199,7 +199,7 @@
       </button>
 
       <!-- Botón único e intuitivo para alternar modo -->
-      <button type="button" class="btn btn-outline switch-to-markdown" id="btn-switch-mode" title="Cambiar a Modo Markdown" aria-label="Cambiar a Modo Markdown">
+      <button type="button" class="btn btn-outline switch-to-markdown" id="btn-switch-mode" title="Cambiar a Modo Markdown">
         <svg class="icon" id="switch-mode-icon" aria-hidden="true" focusable="false"><use href="#icon-markdown"></use></svg> <span class="btn-label" id="switch-mode-label">Modo Markdown</span>
       </button>
     </div>
@@ -312,10 +312,11 @@
           <svg class="icon" aria-hidden="true" focusable="false"><use href="#icon-eye"></use></svg> Vista previa en vivo
         </h2>
         <div class="panel-header-right">
-          <button type="button" class="status-pill ok" id="status-pill" aria-live="polite" aria-label="Estado del renderizado: Listo">
+          <button type="button" class="status-pill ok" id="status-pill" disabled>
             <span class="status-dot" aria-hidden="true"></span>
             <span id="status-txt">Listo</span>
           </button>
+          <span id="status-live" class="sr-only" aria-live="polite"></span>
           <div class="zoom-ctrl-wrapper" id="preview-zoom-wrapper">
             <button class="zoom-pill" id="btn-preview-zoom-reset" type="button" title="Zoom: 100% (Ctrl + Rueda para ajustar, clic para restablecer)" aria-label="Zoom de la vista previa" aria-controls="preview-zoom-popover" aria-haspopup="dialog" aria-expanded="false">
               <svg class="icon" aria-hidden="true" focusable="false"><use href="#icon-zoom"></use></svg>
@@ -334,7 +335,7 @@
             <svg class="icon" id="icon-fullscreen-state" aria-hidden="true" focusable="false"><use href="#icon-maximize"></use></svg>
             <span class="btn-fullscreen-label" id="label-fullscreen-preview">Maximizar</span>
           </button>
-          <span id="last-update" class="last-update-label" aria-label="Última actualización de vista previa">—</span>
+          <span id="last-update" class="last-update-label">—</span>
         </div>
       </div>
 
@@ -380,13 +381,14 @@
     <span id="toast-msg">Listo</span>
   </div>
 
-  <div class="modal-overlay" id="shortcuts-modal" role="dialog" aria-modal="true" aria-labelledby="shortcuts-modal-title">
+  <div class="modal-overlay" id="shortcuts-modal" role="dialog" aria-modal="true" aria-labelledby="shortcuts-modal-title" aria-describedby="shortcuts-modal-desc">
     <div class="modal-box">
       <div class="modal-header">
         <h2 id="shortcuts-modal-title"><svg class="icon" aria-hidden="true" focusable="false"><use href="#icon-keyboard"></use></svg> Atajos de Teclado</h2>
         <button type="button" class="modal-close" id="btn-close-modal" aria-label="Cerrar atajos de teclado"><svg class="icon" aria-hidden="true" focusable="false"><use href="#icon-x"></use></svg></button>
       </div>
       <div class="modal-body">
+        <p id="shortcuts-modal-desc" class="sr-only">Lista de atajos de teclado disponibles para editar, hacer zoom, copiar, guardar e imprimir documentos.</p>
         <div class="shortcut-row"><span>Indentar / Desindentar selección</span><div><kbd class="kbd">Tab</kbd> / <kbd class="kbd">Shift</kbd> + <kbd class="kbd">Tab</kbd></div></div>
         <div class="shortcut-row"><span>Deshacer cambio</span><div><kbd class="kbd">Ctrl</kbd> + <kbd class="kbd">Z</kbd></div></div>
         <div class="shortcut-row"><span>Rehacer cambio</span><div><kbd class="kbd">Ctrl</kbd> + <kbd class="kbd">Y</kbd> / <kbd class="kbd">Ctrl</kbd> + <kbd class="kbd">Shift</kbd> + <kbd class="kbd">Z</kbd></div></div>

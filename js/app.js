@@ -9,59 +9,18 @@
   'use strict';
 
   // --- 0. Carga segura de configuración global ---
-  const FALLBACK_CONFIG = {
-    VERSION: '3.2.5',
-    FONT_SIZE_MIN: 10,
-    FONT_SIZE_MAX: 26,
-    DEFAULT_FONT_SIZE: 14,
-    PREVIEW_ZOOM_MIN: 50,
-    PREVIEW_ZOOM_MAX: 200,
-    DEFAULT_PREVIEW_ZOOM: 100,
-    PREVIEW_ZOOM_STEP: 10,
-    PREVIEW_BASE_FONT_PX: 15,
-    DEBOUNCE_DELAY_MS: 300,
-    HISTORY_LIMIT: 50,
-    HISTORY_DEBOUNCE_MS: 300,
-    TOAST_DURATION_MS: 2400,
-    COPY_FEEDBACK_MS: 1800,
-    ZOOM_PULSE_MS: 350,
-    RESIZE_DEBOUNCE_MS: 100,
-    RESIZE_MIN_RATIO: 0.15,
-    RESIZE_MAX_RATIO: 0.85,
-    RESIZE_STEP_RATIO: 0.04,
-    RESIZER_FALLBACK_WIDTH_PX: 7,
-    RESIZER_FALLBACK_HEIGHT_PX: 12,
-    MOBILE_BREAKPOINT_PX: 768,
-    TABLET_BREAKPOINT_PX: 1024,
-    WHEEL_THRESHOLD: 36,
-    WHEEL_RESET_MS: 180,
-    PINCH_THRESHOLD: 20,
-    CDN_POLL_INTERVAL_MS: 25,
-    CDN_POLL_MAX_ATTEMPTS: 100,
-    THEME_STORAGE_KEY: 'suite_preview_theme',
-    PRISM_AUTOLOADER_URL: 'https://cdn.jsdelivr.net/npm/prismjs@1.29.0/components/',
-    MAX_FILE_SIZE_BYTES: 5 * 1024 * 1024,
-    ALLOWED_EXTENSIONS: ['.html', '.htm', '.md', '.markdown', '.txt']
-  };
-
   const rawAppConfig = window.APP_CONFIG && typeof window.APP_CONFIG === 'object' ? window.APP_CONFIG : null;
   if (!rawAppConfig) {
-    console.error('[AcademicSuite] window.APP_CONFIG no está disponible; aplicando valores de respaldo.');
+    console.error('[AcademicSuite] window.APP_CONFIG no está disponible; usando valores mínimos de respaldo.');
   }
 
-  const CONFIG = {
-    ...FALLBACK_CONFIG,
-    ...(rawAppConfig && rawAppConfig.CONFIG && typeof rawAppConfig.CONFIG === 'object' ? rawAppConfig.CONFIG : {})
-  };
-  const AUTO_CLOSE_MAP = (rawAppConfig && rawAppConfig.AUTO_CLOSE_MAP) || {
-    '<': '>',
-    '(': ')',
-    '[': ']',
-    '{': '}',
-    '"': '"',
-    "'": "'",
-    '`': '`'
-  };
+  const CONFIG = (rawAppConfig && rawAppConfig.CONFIG && typeof rawAppConfig.CONFIG === 'object')
+    ? rawAppConfig.CONFIG
+    : {};
+  const cfg = (key, fallback) => (CONFIG[key] !== undefined ? CONFIG[key] : fallback);
+  const AUTO_CLOSE_MAP = (rawAppConfig && rawAppConfig.AUTO_CLOSE_MAP && typeof rawAppConfig.AUTO_CLOSE_MAP === 'object')
+    ? rawAppConfig.AUTO_CLOSE_MAP
+    : {};
   const CLOSING_DELIMITERS = (rawAppConfig && rawAppConfig.CLOSING_DELIMITERS instanceof Set)
     ? rawAppConfig.CLOSING_DELIMITERS
     : new Set(Object.values(AUTO_CLOSE_MAP));
@@ -98,8 +57,8 @@
   const state = {
     currentMode: 'moodle', // 'moodle' | 'markdown'
     isHubVisible: true,
-    fontSize: CONFIG.DEFAULT_FONT_SIZE,
-    previewZoom: CONFIG.DEFAULT_PREVIEW_ZOOM,
+    fontSize: cfg('DEFAULT_FONT_SIZE', 14),
+    previewZoom: cfg('DEFAULT_PREVIEW_ZOOM', 100),
     isPreviewFullscreen: false,
     zoomPulseTimer: null,
     previewZoomPulseTimer: null,
@@ -109,6 +68,7 @@
     copyCodeTimer: null,
     katexPollTimer: null,
     currentError: null,
+    isSecurityBlocked: false,
     isResizing: false,
     isInitialized: false,
     lastLineCount: null,
@@ -118,6 +78,7 @@
     activeSanitizeContext: null,
     mermaidRenderToken: 0,
     lastMermaidTheme: null,
+    mermaidLoadTimedOut: false,
     missingLibsAtBoot: { katex: false, prism: false, mermaid: false },
 
     buffers: {
@@ -132,6 +93,7 @@
   };
 
   const buttonFeedbackTimers = new WeakMap();
+  const buttonZoomRafIds = new WeakMap();
 
   // --- 3. Caché de Referencias del DOM ---
   let DOM = {};
@@ -145,6 +107,9 @@
 
       // Espacio de trabajo y barra superior
       appWorkspace: document.getElementById('app'),
+      topbar: document.querySelector('.topbar'),
+      statusbar: document.querySelector('.statusbar'),
+      mobileViewNav: document.getElementById('mobile-view-nav'),
       brandTitle: document.getElementById('brand-title'),
       brandIcon: document.getElementById('brand-icon'),
       brandIconSvg: document.getElementById('brand-icon-svg'),
@@ -163,6 +128,7 @@
       // Barra de telemetría y estado
       statusPill: document.getElementById('status-pill'),
       statusTxt: document.getElementById('status-txt'),
+      statusLive: document.getElementById('status-live'),
       charCount: document.getElementById('char-count'),
       lastUpdate: document.getElementById('last-update'),
       themeIcon: document.getElementById('theme-icon'),
@@ -206,7 +172,6 @@
       btnPrint: document.getElementById('btn-print'),
       btnCopyCode: document.getElementById('btn-copy-code'),
       btnUndo: document.getElementById('btn-undo'),
-      btnRedo: document.getElementById('btn-redo'),
       btnShowShortcuts: document.getElementById('btn-show-shortcuts'),
       btnCloseModal: document.getElementById('btn-close-modal'),
 
@@ -383,10 +348,17 @@
     }
   }
 
+  function syncLineNumbersScroll() {
+    if (DOM.lineNumbers && DOM.editor) {
+      DOM.lineNumbers.scrollTop = DOM.editor.scrollTop;
+    }
+  }
+
   function showHub() {
     if (state.isPreviewFullscreen) {
       togglePreviewFullscreen(false);
     }
+    flushPendingHistory();
     closeActiveModal({ restoreFocus: false });
     closeAllZoomPopovers();
     clearTimeout(state.debounceTimer);
@@ -406,6 +378,9 @@
   function selectMode(mode) {
     if (mode !== 'moodle' && mode !== 'markdown') mode = 'moodle';
 
+    if (!state.isHubVisible && state.currentMode !== mode) {
+      flushPendingHistory(state.history[state.currentMode]);
+    }
     clearTimeout(state.debounceTimer);
     clearPendingHistoryTimers();
     state.mermaidRenderToken++;
@@ -415,6 +390,8 @@
 
     state.currentMode = mode;
     state.isHubVisible = false;
+    state.currentError = null;
+    updateLineNumbers(null);
     state.lastLineCount = null;
     state.lastErrorLine = null;
 
@@ -428,6 +405,7 @@
       DOM.editor.focus();
     }
     updateLineNumbers(null);
+    syncLineNumbersScroll();
     renderPreview();
     updateUndoButtonState();
 
@@ -482,6 +460,8 @@
     closeModeSwitchModal();
     const isMoodle = state.currentMode === 'moodle';
     const currentCode = DOM.editor ? DOM.editor.value : '';
+    state.currentError = null;
+    updateLineNumbers(null);
 
     if (isMoodle) {
       const converted = (window.MarkdownEngine && typeof window.MarkdownEngine.htmlToMarkdown === 'function')
@@ -507,6 +487,8 @@
     const targetName = isMoodle ? 'Markdown' : 'Moodle (HTML)';
     const cleanTpl = targetMode === 'moodle' ? DEFAULT_MOODLE_TEMPLATE : DEFAULT_MARKDOWN_TEMPLATE;
 
+    state.currentError = null;
+    updateLineNumbers(null);
     resetModeBufferAndHistory(targetMode, cleanTpl);
     selectMode(targetMode);
     showToast(`Modo cambiado a ${targetName} (lienzo limpio)`);
@@ -546,7 +528,9 @@
     setSvgUseHref(DOM.brandIconSvg, isMoodle ? '#icon-school' : '#icon-markdown');
 
     if (DOM.btnSwitchMode) {
-      DOM.btnSwitchMode.title = isMoodle ? 'Cambiar a Modo Markdown' : 'Cambiar a Modo Moodle';
+      const switchLabel = isMoodle ? 'Cambiar a Modo Markdown' : 'Cambiar a Modo Moodle';
+      DOM.btnSwitchMode.title = switchLabel;
+      DOM.btnSwitchMode.setAttribute('aria-label', switchLabel);
       DOM.btnSwitchMode.classList.toggle('switch-to-markdown', isMoodle);
       DOM.btnSwitchMode.classList.toggle('switch-to-moodle', !isMoodle);
     }
@@ -607,11 +591,25 @@
     h.stack = h.stack.slice(0, h.index + 1);
     h.stack.push(content);
 
-    if (h.stack.length > CONFIG.HISTORY_LIMIT) {
+    if (h.stack.length > cfg('HISTORY_LIMIT', 50)) {
       h.stack.shift();
     } else {
       h.index++;
     }
+  }
+
+  function flushPendingHistory(h = getActiveHistory()) {
+    if (!h || !DOM.editor) return false;
+    let flushed = false;
+    if (h.recordTimer) {
+      clearTimeout(h.recordTimer);
+      h.recordTimer = null;
+    }
+    if (DOM.editor.value !== h.stack[h.index]) {
+      pushToHistoryStack(h, DOM.editor.value);
+      flushed = true;
+    }
+    return flushed;
   }
 
   function pushHistoryState(content, immediate = false) {
@@ -631,7 +629,10 @@
     if (immediate) {
       commit();
     } else {
-      h.recordTimer = setTimeout(commit, CONFIG.HISTORY_DEBOUNCE_MS);
+      h.recordTimer = setTimeout(commit, cfg('HISTORY_DEBOUNCE_MS', 300));
+      if (state.currentMode === mode) {
+        updateUndoButtonState();
+      }
     }
   }
 
@@ -654,24 +655,20 @@
     const h = getActiveHistory();
     if (!h || !DOM.editor) return;
 
-    if (h.recordTimer || DOM.editor.value !== h.stack[h.index]) {
-      clearTimeout(h.recordTimer);
-      h.recordTimer = null;
-      if (DOM.editor.value !== h.stack[h.index]) {
-        pushToHistoryStack(h, DOM.editor.value);
-      }
-    }
+    flushPendingHistory(h);
 
     if (h.index > 0) {
       h.isUndoing = true;
       h.index--;
       DOM.editor.value = h.stack[h.index];
       state.buffers[state.currentMode] = DOM.editor.value;
+      syncLineNumbersScroll();
       schedulePreviewUpdate();
       showToast('Acción deshecha');
       h.isUndoing = false;
       updateUndoButtonState();
     } else {
+      updateUndoButtonState();
       showToast('No hay más acciones para deshacer');
     }
   }
@@ -680,39 +677,34 @@
     const h = getActiveHistory();
     if (!h || !DOM.editor) return;
 
-    if (h.recordTimer) {
-      clearTimeout(h.recordTimer);
-      h.recordTimer = null;
-    }
+    flushPendingHistory(h);
 
     if (h.index < h.stack.length - 1) {
       h.isUndoing = true;
       h.index++;
       DOM.editor.value = h.stack[h.index];
       state.buffers[state.currentMode] = DOM.editor.value;
+      syncLineNumbersScroll();
       schedulePreviewUpdate();
       showToast('Acción rehecha');
       h.isUndoing = false;
       updateUndoButtonState();
     } else {
+      updateUndoButtonState();
       showToast('No hay acciones para rehacer');
     }
   }
 
   function updateUndoButtonState() {
     const h = getActiveHistory();
-    const canUndo = Boolean(h && h.index > 0);
-    const canRedo = Boolean(h && h.index < h.stack.length - 1);
+    const hasPendingEdit = Boolean(h && DOM.editor && !state.isHubVisible && DOM.editor.value !== h.stack[h.index]);
+    const canUndo = Boolean(h && (h.index > 0 || hasPendingEdit));
 
     if (DOM.btnUndo) {
       DOM.btnUndo.disabled = !canUndo;
       DOM.btnUndo.setAttribute('aria-disabled', canUndo ? 'false' : 'true');
       DOM.btnUndo.style.opacity = canUndo ? '1' : '0.45';
       DOM.btnUndo.style.pointerEvents = canUndo ? 'auto' : 'none';
-    }
-    if (DOM.btnRedo) {
-      DOM.btnRedo.disabled = !canRedo;
-      DOM.btnRedo.setAttribute('aria-disabled', canRedo ? 'false' : 'true');
     }
   }
 
@@ -756,8 +748,12 @@
     state.purifyHooksConfigured = true;
   }
 
+  function isDOMPurifyAvailable() {
+    return Boolean(window.DOMPurify && typeof window.DOMPurify.sanitize === 'function');
+  }
+
   function sanitizePreviewHtml(rawHtml, mode) {
-    if (!window.DOMPurify || typeof window.DOMPurify.sanitize !== 'function') {
+    if (!isDOMPurifyAvailable()) {
       return null;
     }
     configureDOMPurifyHooks();
@@ -767,20 +763,27 @@
     state.activeSanitizeContext = isMarkdown ? 'markdown' : 'moodle';
 
     try {
-      return window.DOMPurify.sanitize(rawHtml, {
+      const purifyConfig = {
         USE_PROFILES: { html: true, svg: true, mathMl: true },
         ADD_ATTR: isMarkdown
           ? ['target', 'data-mermaid-code', 'data-alert-type', 'checked', 'disabled', 'start']
           : ['target', 'checked', 'disabled', 'start'],
         ADD_TAGS: isMarkdown ? ['use'] : []
-      });
+      };
+      if (!isMarkdown) {
+        purifyConfig.FORBID_TAGS = [
+          'style', 'form', 'input', 'textarea', 'select', 'option',
+          'button', 'iframe', 'object', 'embed', 'base', 'meta', 'link'
+        ];
+      }
+      return window.DOMPurify.sanitize(rawHtml, purifyConfig);
     } finally {
       state.activeSanitizeContext = prevContext;
     }
   }
 
   function sanitizeMermaidSvg(svgCode) {
-    if (!window.DOMPurify || typeof window.DOMPurify.sanitize !== 'function') {
+    if (!isDOMPurifyAvailable()) {
       return null;
     }
     configureDOMPurifyHooks();
@@ -790,7 +793,8 @@
 
     try {
       return window.DOMPurify.sanitize(svgCode, {
-        USE_PROFILES: { svg: true, svgFilters: true }
+        USE_PROFILES: { svg: true, svgFilters: true },
+        FORBID_TAGS: ['script', 'foreignObject', 'iframe', 'object', 'embed', 'form']
       });
     } finally {
       state.activeSanitizeContext = prevContext;
@@ -827,13 +831,67 @@
     if (dangling2 && dangling2.parentElement !== outputEl) dangling2.remove();
   }
 
+  function showMermaidNotice(outputEl, title, message, icon = '⚙️') {
+    if (!outputEl) return;
+    outputEl.classList.add('has-error');
+    outputEl.classList.remove('rendered');
+    outputEl.innerHTML = `
+      <div class="mermaid-syntax-hint">
+        <span class="mermaid-hint-icon">${icon}</span>
+        <div class="mermaid-hint-body">
+          <strong>${escapeHtml(title)}</strong>
+          <span>${escapeHtml(message)}</span>
+        </div>
+      </div>
+    `;
+  }
+
+  function showMermaidUnavailableNotice() {
+    if (!DOM.previewInner || state.currentMode !== 'markdown') return;
+    DOM.previewInner.querySelectorAll('.mermaid-block').forEach((block) => {
+      const outputEl = block.querySelector('.mermaid-output');
+      if (!outputEl || outputEl.classList.contains('rendered')) return;
+      const rawCode = extractMermaidCode(block);
+      if (!rawCode || !rawCode.trim()) {
+        showMermaidNotice(
+          outputEl,
+          'Diagrama Mermaid vacío',
+          'Escribe sintaxis Mermaid válida para previsualizar el diagrama.'
+        );
+      } else {
+        showMermaidNotice(
+          outputEl,
+          'Motor Mermaid no disponible',
+          'No se pudo cargar Mermaid desde el CDN. Verifica tu conexión o bloqueadores de red.',
+          '⚠️'
+        );
+      }
+    });
+  }
+
   async function renderMermaidDiagrams() {
+    if (state.isSecurityBlocked || !isDOMPurifyAvailable()) return;
     if (state.currentMode !== 'markdown' || !DOM.previewInner) return;
     const blocks = DOM.previewInner.querySelectorAll('.mermaid-block');
     if (blocks.length === 0) return;
 
     if (!window.mermaid || typeof window.mermaid.render !== 'function') {
       state.missingLibsAtBoot.mermaid = true;
+      if (state.mermaidLoadTimedOut || document.readyState === 'complete') {
+        showMermaidUnavailableNotice();
+      } else {
+        blocks.forEach((block) => {
+          const outputEl = block.querySelector('.mermaid-output');
+          const rawCode = extractMermaidCode(block);
+          if (outputEl && (!rawCode || !rawCode.trim())) {
+            showMermaidNotice(
+              outputEl,
+              'Diagrama Mermaid vacío',
+              'Escribe sintaxis Mermaid válida para previsualizar el diagrama.'
+            );
+          }
+        });
+      }
       return;
     }
 
@@ -845,6 +903,7 @@
           startOnLoad: false,
           theme: isDark ? 'dark' : 'default',
           securityLevel: 'strict',
+          htmlLabels: false,
           fontFamily: 'Montserrat, system-ui, -apple-system, sans-serif',
           fontSize: 13,
           flowchart: {
@@ -889,7 +948,15 @@
       const outputEl = block.querySelector('.mermaid-output');
       const rawCode = extractMermaidCode(block);
 
-      if (!outputEl || !rawCode || !rawCode.trim()) continue;
+      if (!outputEl) continue;
+      if (!rawCode || !rawCode.trim()) {
+        showMermaidNotice(
+          outputEl,
+          'Diagrama Mermaid vacío',
+          'Escribe sintaxis Mermaid válida para previsualizar el diagrama.'
+        );
+        continue;
+      }
 
       const uniqueId = `mermaid_diag_${Date.now()}_${i}_${Math.floor(Math.random() * 1000)}`;
 
@@ -915,29 +982,25 @@
         cleanupMermaidDanglingNodes(uniqueId, outputEl);
         if (currentToken !== state.mermaidRenderToken || state.currentMode !== 'markdown') return;
 
-        outputEl.classList.add('has-error');
         const firstLineErr = err && err.message ? err.message.split('\n')[0] : 'Error en sintaxis de diagrama';
-        outputEl.innerHTML = `
-          <div class="mermaid-syntax-hint">
-            <span class="mermaid-hint-icon">⚙️</span>
-            <div class="mermaid-hint-body">
-              <strong>Diagrama Mermaid en edición</strong>
-              <span>Esperando sintaxis completa (${escapeHtml(firstLineErr)})</span>
-            </div>
-          </div>
-        `;
+        showMermaidNotice(
+          outputEl,
+          'Diagrama Mermaid en edición',
+          `Esperando sintaxis completa (${firstLineErr})`
+        );
       }
     }
   }
 
   function highlightCodeBlocks() {
+    if (state.isSecurityBlocked || !isDOMPurifyAvailable()) return;
     if (!DOM.previewInner) return;
     if (!window.Prism) {
       state.missingLibsAtBoot.prism = true;
       return;
     }
     if (window.Prism.plugins && window.Prism.plugins.autoloader && !window.Prism.plugins.autoloader.languages_path) {
-      window.Prism.plugins.autoloader.languages_path = CONFIG.PRISM_AUTOLOADER_URL;
+      window.Prism.plugins.autoloader.languages_path = cfg('PRISM_AUTOLOADER_URL', 'https://cdn.jsdelivr.net/npm/prismjs@1.29.0/components/');
     }
     try {
       window.Prism.highlightAllUnder(DOM.previewInner);
@@ -947,6 +1010,7 @@
   }
 
   function renderMathExpressions() {
+    if (state.isSecurityBlocked || !isDOMPurifyAvailable()) return;
     if (!DOM.previewInner) return;
     if (typeof window.renderMathInElement !== 'function') {
       state.missingLibsAtBoot.katex = true;
@@ -991,11 +1055,25 @@
         if (DOM.emptyState) DOM.emptyState.style.display = 'flex';
         DOM.previewInner.style.display = 'none';
         DOM.previewInner.textContent = '';
-        state.currentError = null;
-        setRenderStatus('ok');
-        const metrics = countTextMetrics(editorText);
-        updateLineNumbers(null, metrics.totalLines);
-        updateContentStatistics(metrics);
+        state.isSecurityBlocked = !isDOMPurifyAvailable();
+        if (state.isSecurityBlocked) {
+          const secErr = {
+            line: 1,
+            type: 'Seguridad',
+            message: 'Sanitizador DOMPurify no disponible: vista previa HTML bloqueada'
+          };
+          state.currentError = secErr;
+          setRenderStatus('error', secErr);
+          const metrics = countTextMetrics(editorText);
+          updateLineNumbers(secErr.line, metrics.totalLines);
+          updateContentStatistics(metrics);
+        } else {
+          state.currentError = null;
+          setRenderStatus('ok');
+          const metrics = countTextMetrics(editorText);
+          updateLineNumbers(null, metrics.totalLines);
+          updateContentStatistics(metrics);
+        }
         if (DOM.lastUpdate) DOM.lastUpdate.textContent = '—';
         return;
       }
@@ -1012,6 +1090,7 @@
       const safeHtml = sanitizePreviewHtml(rawHtml, state.currentMode);
       if (safeHtml === null) {
         state.mermaidRenderToken++;
+        state.isSecurityBlocked = true;
         renderFailClosedFallback(
           editorText,
           'DOMPurify no está disponible (posible bloqueo de red o CDN). Se muestra texto plano para prevenir ejecución XSS.'
@@ -1030,6 +1109,7 @@
         return;
       }
 
+      state.isSecurityBlocked = false;
       DOM.previewInner.innerHTML = safeHtml;
 
       highlightCodeBlocks();
@@ -1074,7 +1154,7 @@
     updateLineNumbers(state.currentError ? state.currentError.line : null, metrics.totalLines);
     updateContentStatistics(metrics);
     clearTimeout(state.debounceTimer);
-    state.debounceTimer = setTimeout(renderPreview, CONFIG.DEBOUNCE_DELAY_MS);
+    state.debounceTimer = setTimeout(renderPreview, cfg('DEBOUNCE_DELAY_MS', 300));
   }
 
   function updateLineNumbers(errorLine = undefined, precomputedLines = null) {
@@ -1098,6 +1178,8 @@
     if (prevErrorLine !== null && prevErrorLine >= 1 && prevErrorLine <= container.childElementCount) {
       const prevNode = container.children[prevErrorLine - 1];
       if (prevNode) prevNode.classList.remove('line-err');
+    } else if (effectiveErrorLine === null && state.lastLineCount === null) {
+      container.querySelectorAll('.line-err').forEach((node) => node.classList.remove('line-err'));
     }
 
     const currentCount = container.childElementCount;
@@ -1135,18 +1217,39 @@
   function setRenderStatus(status, errorInfo = null) {
     if (!DOM.statusPill || !DOM.statusTxt) return;
 
+    const isError = status === 'error';
     DOM.statusPill.classList.remove('ok', 'updating', 'error');
     DOM.statusPill.classList.add(status);
+    DOM.statusPill.disabled = !isError;
 
-    if (status === 'error' && errorInfo) {
+    let ariaLabel = 'Estado del renderizado: Listo';
+    let liveAnnouncement = '';
+
+    if (isError && errorInfo) {
       DOM.statusTxt.textContent = `⚠ ${errorInfo.type} L:${errorInfo.line}`;
       DOM.statusPill.title = `Clic para ir a la línea ${errorInfo.line}: ${errorInfo.message}`;
+      ariaLabel = `Error de ${errorInfo.type} en línea ${errorInfo.line}: ${errorInfo.message}. Clic para ir a la línea.`;
+      liveAnnouncement = `Error de ${errorInfo.type} en línea ${errorInfo.line}: ${errorInfo.message}`;
+    } else if (isError) {
+      DOM.statusTxt.textContent = '⚠ Error';
+      DOM.statusPill.title = 'Error en el contenido';
+      ariaLabel = 'Estado del renderizado: Error';
+      liveAnnouncement = 'Error en el renderizado';
     } else if (status === 'updating') {
       DOM.statusTxt.textContent = 'Procesando...';
       DOM.statusPill.title = '';
+      ariaLabel = 'Estado del renderizado: Procesando';
+      liveAnnouncement = '';
     } else {
       DOM.statusTxt.textContent = 'Listo';
       DOM.statusPill.title = '';
+      ariaLabel = 'Estado del renderizado: Listo';
+      liveAnnouncement = 'Estado del renderizado: Listo';
+    }
+
+    DOM.statusPill.setAttribute('aria-label', ariaLabel);
+    if (DOM.statusLive) {
+      DOM.statusLive.textContent = liveAnnouncement;
     }
   }
 
@@ -1167,6 +1270,7 @@
 
     const approxLineHeight = state.fontSize * 1.65;
     DOM.editor.scrollTop = Math.max(0, (lineNumber - 4) * approxLineHeight);
+    syncLineNumbersScroll();
 
     if (state.currentError) {
       showToast(`Línea ${lineNumber}: ${state.currentError.message}`);
@@ -1181,7 +1285,7 @@
     DOM.toast.classList.add('show');
     state.toastTimer = setTimeout(() => {
       if (DOM.toast) DOM.toast.classList.remove('show');
-    }, CONFIG.TOAST_DURATION_MS);
+    }, cfg('TOAST_DURATION_MS', 2400));
   }
 
   // --- 7. Operaciones de Edición, Zoom, Exportación y Archivos ---
@@ -1189,18 +1293,25 @@
   function pulseZoomButton(btnEl, timerKey) {
     if (!btnEl) return;
     clearTimeout(state[timerKey]);
+    const prevRafId = buttonZoomRafIds.get(btnEl);
+    if (prevRafId) {
+      cancelAnimationFrame(prevRafId);
+      buttonZoomRafIds.delete(btnEl);
+    }
     btnEl.classList.remove('zoom-active');
-    requestAnimationFrame(() => {
+    const rafId = requestAnimationFrame(() => {
+      buttonZoomRafIds.delete(btnEl);
       if (!btnEl) return;
       btnEl.classList.add('zoom-active');
       state[timerKey] = setTimeout(() => {
         if (btnEl) btnEl.classList.remove('zoom-active');
-      }, CONFIG.ZOOM_PULSE_MS);
+      }, cfg('ZOOM_PULSE_MS', 350));
     });
+    buttonZoomRafIds.set(btnEl, rafId);
   }
 
   function applyEditorFontSize(targetSize, { pulse = true } = {}) {
-    state.fontSize = Math.min(Math.max(targetSize, CONFIG.FONT_SIZE_MIN), CONFIG.FONT_SIZE_MAX);
+    state.fontSize = Math.min(Math.max(targetSize, cfg('FONT_SIZE_MIN', 10)), cfg('FONT_SIZE_MAX', 26));
     const sizePx = `${state.fontSize}px`;
 
     if (DOM.editor) DOM.editor.style.fontSize = sizePx;
@@ -1216,8 +1327,8 @@
   }
 
   function applyPreviewZoom(targetZoom, { pulse = true } = {}) {
-    const min = CONFIG.PREVIEW_ZOOM_MIN;
-    const max = CONFIG.PREVIEW_ZOOM_MAX;
+    const min = cfg('PREVIEW_ZOOM_MIN', 50);
+    const max = cfg('PREVIEW_ZOOM_MAX', 200);
     state.previewZoom = Math.min(Math.max(targetZoom, min), max);
     const zoomLabel = `${state.previewZoom}%`;
 
@@ -1225,7 +1336,7 @@
       DOM.previewCard.style.zoom = '';
     }
     if (DOM.previewInner) {
-      const scaledFontPx = (CONFIG.PREVIEW_BASE_FONT_PX * state.previewZoom) / 100;
+      const scaledFontPx = (cfg('PREVIEW_BASE_FONT_PX', 15) * state.previewZoom) / 100;
       DOM.previewInner.style.setProperty('--preview-font-size', `${scaledFontPx}px`);
     }
     if (DOM.labelPreviewZoom) DOM.labelPreviewZoom.textContent = zoomLabel;
@@ -1242,15 +1353,15 @@
   }
 
   function changePreviewZoom(delta) {
-    applyPreviewZoom(state.previewZoom + (delta * CONFIG.PREVIEW_ZOOM_STEP));
+    applyPreviewZoom(state.previewZoom + (delta * cfg('PREVIEW_ZOOM_STEP', 10)));
   }
 
   function resetEditorFont() {
-    applyEditorFontSize(CONFIG.DEFAULT_FONT_SIZE);
+    applyEditorFontSize(cfg('DEFAULT_FONT_SIZE', 14));
   }
 
   function resetPreviewZoom() {
-    applyPreviewZoom(CONFIG.DEFAULT_PREVIEW_ZOOM);
+    applyPreviewZoom(cfg('DEFAULT_PREVIEW_ZOOM', 100));
   }
 
   function resetZoom() {
@@ -1272,7 +1383,7 @@
     }
 
     if (persist) {
-      SafeStorage.set(CONFIG.THEME_STORAGE_KEY, state.isDarkMode ? 'dark' : 'light');
+      SafeStorage.set(cfg('THEME_STORAGE_KEY', 'suite_preview_theme'), state.isDarkMode ? 'dark' : 'light');
     }
 
     if (state.currentMode === 'markdown') {
@@ -1326,11 +1437,12 @@
     const label = btn.querySelector('span');
     if (label) label.textContent = activeLabel;
 
+    const copyFeedbackMs = cfg('COPY_FEEDBACK_MS', 1800);
     const timer = setTimeout(() => {
       buttonFeedbackTimers.delete(btn);
       if (activeClass) btn.classList.remove(activeClass);
       if (label) label.textContent = defaultLabel;
-    }, CONFIG.COPY_FEEDBACK_MS);
+    }, copyFeedbackMs);
     buttonFeedbackTimers.set(btn, timer);
   }
 
@@ -1358,7 +1470,7 @@
       setSvgUseHref(DOM.btnCopyCode.querySelector('svg'), '#icon-copy');
       const restoredLabel = DOM.btnCopyCode.querySelector('.btn-label');
       if (restoredLabel) restoredLabel.textContent = 'Copiar';
-    }, CONFIG.COPY_FEEDBACK_MS);
+    }, cfg('COPY_FEEDBACK_MS', 1800));
   }
 
   function restoreDefaultTemplate() {
@@ -1424,15 +1536,17 @@
   function loadFileContent(file) {
     if (!file) return;
 
-    if (file.size > CONFIG.MAX_FILE_SIZE_BYTES) {
-      showToast(`El archivo supera el límite de seguridad (${CONFIG.MAX_FILE_SIZE_BYTES / (1024 * 1024)} MB)`);
+    const maxFileSizeBytes = cfg('MAX_FILE_SIZE_BYTES', 5 * 1024 * 1024);
+    if (file.size > maxFileSizeBytes) {
+      showToast(`El archivo supera el límite de seguridad (${maxFileSizeBytes / (1024 * 1024)} MB)`);
       return;
     }
 
+    const allowedExtensions = cfg('ALLOWED_EXTENSIONS', ['.html', '.htm', '.md', '.markdown', '.txt']);
     const extension = getFileExtension(file.name);
-    if (!extension || !CONFIG.ALLOWED_EXTENSIONS.includes(extension)) {
+    if (!extension || !allowedExtensions.includes(extension)) {
       const label = extension || 'sin extensión';
-      showToast(`Formato "${label}" no compatible. Usa archivos de texto (${CONFIG.ALLOWED_EXTENSIONS.join(', ')})`);
+      showToast(`Formato "${label}" no compatible. Usa archivos de texto (${allowedExtensions.join(', ')})`);
       return;
     }
 
@@ -1486,8 +1600,9 @@
   }
 
   function isMobileOrTablet() {
-    return window.matchMedia(`(max-width: ${CONFIG.TABLET_BREAKPOINT_PX}px)`).matches ||
-      ('ontouchstart' in window && window.innerWidth <= CONFIG.TABLET_BREAKPOINT_PX);
+    const tabletBreakpoint = cfg('TABLET_BREAKPOINT_PX', 1024);
+    return window.matchMedia(`(max-width: ${tabletBreakpoint}px)`).matches ||
+      ('ontouchstart' in window && window.innerWidth <= tabletBreakpoint);
   }
 
   function closeAllZoomPopovers({ restoreTriggerFocus = false } = {}) {
@@ -1505,17 +1620,62 @@
     }
   }
 
+  function setupGlobalModalAndKeyboardEvents() {
+    window.addEventListener('keydown', (e) => {
+      if (e.key === 'Tab' && state.activeModal) {
+        const focusables = getFocusableElements(state.activeModal.element);
+        if (focusables.length === 0) {
+          e.preventDefault();
+          return;
+        }
+        const first = focusables[0];
+        const last = focusables[focusables.length - 1];
+        if (e.shiftKey && (document.activeElement === first || !state.activeModal.element.contains(document.activeElement))) {
+          e.preventDefault();
+          last.focus();
+        } else if (!e.shiftKey && (document.activeElement === last || !state.activeModal.element.contains(document.activeElement))) {
+          e.preventDefault();
+          first.focus();
+        }
+        return;
+      }
+
+      if (e.key === 'Escape') {
+        if (hasAnyOpenPopover()) {
+          e.preventDefault();
+          closeAllZoomPopovers({ restoreTriggerFocus: true });
+        } else if (state.activeModal) {
+          e.preventDefault();
+          closeActiveModal();
+        } else if (state.isPreviewFullscreen) {
+          e.preventDefault();
+          togglePreviewFullscreen(false);
+        }
+      }
+    });
+  }
+
   function setupRickrollEasterEgg() {
     let waitingForReturn = false;
+    let hasLeftTab = false;
+    let popupCheckTimer = null;
 
     const cleanupReturnListeners = () => {
+      clearTimeout(popupCheckTimer);
+      popupCheckTimer = null;
+      window.removeEventListener('blur', onWindowLeave);
       window.removeEventListener('focus', onUserReturn);
       document.removeEventListener('visibilitychange', onVisibilityChange);
     };
 
+    const onWindowLeave = () => {
+      hasLeftTab = true;
+    };
+
     const onUserReturn = () => {
-      if (!waitingForReturn) return;
+      if (!waitingForReturn || !hasLeftTab) return;
       waitingForReturn = false;
+      hasLeftTab = false;
       cleanupReturnListeners();
 
       if (DOM.rickrollModal) {
@@ -1525,18 +1685,38 @@
     };
 
     const onVisibilityChange = () => {
-      if (document.visibilityState === 'visible') {
+      if (document.visibilityState === 'hidden') {
+        hasLeftTab = true;
+      } else if (document.visibilityState === 'visible') {
         onUserReturn();
       }
     };
 
     const triggerRickroll = () => {
       cleanupReturnListeners();
-      window.open('surprise.html', '_blank', 'noopener,noreferrer');
+      let popupRef = null;
+      try {
+        popupRef = window.open('surprise.html', '_blank', 'noopener,noreferrer');
+      } catch (err) {
+        console.warn('[Rickroll] Error al intentar abrir sorpresa:', err);
+      }
 
       waitingForReturn = true;
+      hasLeftTab = false;
+      window.addEventListener('blur', onWindowLeave);
       window.addEventListener('focus', onUserReturn);
       document.addEventListener('visibilitychange', onVisibilityChange);
+
+      popupCheckTimer = setTimeout(() => {
+        const stillFocused = !document.hasFocus || document.hasFocus();
+        if (waitingForReturn && !hasLeftTab && document.visibilityState !== 'hidden' && stillFocused) {
+          waitingForReturn = false;
+          cleanupReturnListeners();
+          if (popupRef === null) {
+            showToast('Activa las ventanas emergentes para abrir la sorpresa 🎵');
+          }
+        }
+      }, 800);
     };
 
     const bindInteractiveBadge = (el) => {
@@ -1566,37 +1746,6 @@
         if (e.target === DOM.rickrollModal) closeRickrollModal();
       });
     }
-
-    // Gestión global de foco en modales (Tab trap) y tecla Escape
-    window.addEventListener('keydown', (e) => {
-      if (e.key === 'Tab' && state.activeModal) {
-        const focusables = getFocusableElements(state.activeModal.element);
-        if (focusables.length === 0) {
-          e.preventDefault();
-          return;
-        }
-        const first = focusables[0];
-        const last = focusables[focusables.length - 1];
-        if (e.shiftKey && (document.activeElement === first || !state.activeModal.element.contains(document.activeElement))) {
-          e.preventDefault();
-          last.focus();
-        } else if (!e.shiftKey && (document.activeElement === last || !state.activeModal.element.contains(document.activeElement))) {
-          e.preventDefault();
-          first.focus();
-        }
-        return;
-      }
-
-      if (e.key === 'Escape') {
-        if (hasAnyOpenPopover()) {
-          closeAllZoomPopovers({ restoreTriggerFocus: true });
-        } else if (state.activeModal) {
-          closeActiveModal();
-        } else if (state.isPreviewFullscreen) {
-          togglePreviewFullscreen(false);
-        }
-      }
-    });
   }
 
   // --- 9. Registro Seguro de Eventos ---
@@ -1604,8 +1753,6 @@
   function bindModeTrigger(el, mode) {
     if (!el) return;
     el.addEventListener('click', () => {
-      const sel = window.getSelection ? window.getSelection().toString() : '';
-      if (sel && sel.trim().length > 0) return;
       selectMode(mode);
     });
     if (el.tagName !== 'BUTTON') {
@@ -1677,7 +1824,6 @@
     if (DOM.btnToggleTheme) DOM.btnToggleTheme.addEventListener('click', toggleTheme);
     if (DOM.btnCopyCode) DOM.btnCopyCode.addEventListener('click', copyCodeToClipboard);
     if (DOM.btnUndo) DOM.btnUndo.addEventListener('click', undoChange);
-    if (DOM.btnRedo) DOM.btnRedo.addEventListener('click', redoChange);
     if (DOM.btnSaveFile) DOM.btnSaveFile.addEventListener('click', downloadCurrentFile);
     if (DOM.btnPrint) DOM.btnPrint.addEventListener('click', () => window.print());
     if (DOM.btnShowShortcuts) DOM.btnShowShortcuts.addEventListener('click', openShortcutsModal);
@@ -1688,13 +1834,13 @@
       DOM.btnFontReset,
       DOM.editorZoomPopover,
       resetEditorFont,
-      `Tamaño de fuente restablecido a ${CONFIG.DEFAULT_FONT_SIZE}px`
+      `Tamaño de fuente restablecido a ${cfg('DEFAULT_FONT_SIZE', 14)}px`
     );
     bindZoomPopoverTrigger(
       DOM.btnPreviewZoomReset,
       DOM.previewZoomPopover,
       resetPreviewZoom,
-      `Zoom de vista previa restablecido a ${CONFIG.DEFAULT_PREVIEW_ZOOM}%`
+      `Zoom de vista previa restablecido a ${cfg('DEFAULT_PREVIEW_ZOOM', 100)}%`
     );
 
     if (DOM.btnFontPopoverDec) DOM.btnFontPopoverDec.addEventListener('click', (e) => { e.stopPropagation(); changeFontSize(-1); });
@@ -1714,7 +1860,7 @@
     if (DOM.btnOpenFile && DOM.fileInput) {
       DOM.btnOpenFile.addEventListener('click', () => {
         DOM.fileInput.value = '';
-        DOM.fileInput.accept = CONFIG.ALLOWED_EXTENSIONS.join(',');
+        DOM.fileInput.accept = cfg('ALLOWED_EXTENSIONS', ['.html', '.htm', '.md', '.markdown', '.txt']).join(',');
         DOM.fileInput.click();
       });
 
@@ -1825,6 +1971,7 @@
     } else {
       DOM.panels.classList.add('view-mode-split');
       updateLineNumbers();
+      syncLineNumbersScroll();
     }
   }
 
@@ -1833,11 +1980,13 @@
     const start = DOM.editor.selectionStart;
     const end = DOM.editor.selectionEnd;
     const value = DOM.editor.value;
-    const isMultiLine = value.slice(start, end).includes('\n');
+    const hasTrailingNewline = end > start && value[end - 1] === '\n';
+    const effectiveEnd = hasTrailingNewline ? end - 1 : end;
+    const isMultiLine = value.slice(start, effectiveEnd).includes('\n') || hasTrailingNewline;
 
     if (e.shiftKey || isMultiLine) {
       const lineStart = start === 0 ? 0 : value.lastIndexOf('\n', start - 1) + 1;
-      let lineEnd = value.indexOf('\n', end);
+      let lineEnd = value.indexOf('\n', effectiveEnd);
       if (lineEnd === -1) lineEnd = value.length;
 
       const block = value.slice(lineStart, lineEnd);
@@ -1985,9 +2134,7 @@
       commitEditorChange(DOM.editor.value);
     });
 
-    DOM.editor.addEventListener('scroll', () => {
-      if (DOM.lineNumbers) DOM.lineNumbers.scrollTop = DOM.editor.scrollTop;
-    });
+    DOM.editor.addEventListener('scroll', syncLineNumbersScroll);
 
     DOM.editor.addEventListener('keydown', (e) => {
       if (e.key === 'Tab' && !e.ctrlKey && !e.metaKey && !e.altKey) {
@@ -2047,7 +2194,7 @@
   function setupResizerEvents() {
     if (!DOM.resizer || !DOM.panels) return;
 
-    const isVerticalStack = () => window.innerWidth <= CONFIG.MOBILE_BREAKPOINT_PX;
+    const isVerticalStack = () => window.innerWidth <= cfg('MOBILE_BREAKPOINT_PX', 768);
     let dragAnimationFrame = null;
     let pendingCoords = null;
     let cachedRect = null;
@@ -2062,11 +2209,19 @@
     const getResizerThickness = (isVert) => {
       const measured = isVert ? DOM.resizer.offsetHeight : DOM.resizer.offsetWidth;
       if (measured > 0) return measured;
-      return isVert ? CONFIG.RESIZER_FALLBACK_HEIGHT_PX : CONFIG.RESIZER_FALLBACK_WIDTH_PX;
+      return isVert ? cfg('RESIZER_FALLBACK_HEIGHT_PX', 12) : cfg('RESIZER_FALLBACK_WIDTH_PX', 7);
+    };
+
+    const updateCachedMetrics = () => {
+      const isVert = isVerticalStack();
+      cachedRect = DOM.panels.getBoundingClientRect();
+      const thickness = getResizerThickness(isVert);
+      cachedTotalSize = (isVert ? cachedRect.height : cachedRect.width) - thickness;
+      return cachedTotalSize > 0;
     };
 
     const applySplitRatio = (percentage, isVert) => {
-      const clamped = Math.min(Math.max(percentage, CONFIG.RESIZE_MIN_RATIO), CONFIG.RESIZE_MAX_RATIO);
+      const clamped = Math.min(Math.max(percentage, cfg('RESIZE_MIN_RATIO', 0.15)), cfg('RESIZE_MAX_RATIO', 0.85));
       const pctStr = `${(clamped * 100).toFixed(2)}%`;
 
       if (DOM.leftPanel) {
@@ -2137,15 +2292,13 @@
       document.removeEventListener('touchmove', onTouchMove);
       document.removeEventListener('touchend', stopResize);
       document.removeEventListener('touchcancel', stopResize);
+      window.removeEventListener('blur', stopResize);
     };
 
     const startResize = () => {
       if (state.isResizing) return;
       const isVert = isVerticalStack();
-      cachedRect = DOM.panels.getBoundingClientRect();
-      const thickness = getResizerThickness(isVert);
-      cachedTotalSize = (isVert ? cachedRect.height : cachedRect.width) - thickness;
-      if (cachedTotalSize <= 0) return;
+      if (!updateCachedMetrics()) return;
 
       state.isResizing = true;
       DOM.resizer.classList.add('dragging');
@@ -2157,6 +2310,7 @@
       document.addEventListener('touchmove', onTouchMove, { passive: false });
       document.addEventListener('touchend', stopResize);
       document.addEventListener('touchcancel', stopResize);
+      window.addEventListener('blur', stopResize);
     };
 
     DOM.resizer.addEventListener('mousedown', startResize);
@@ -2174,13 +2328,14 @@
 
       const currentSize = isVert ? DOM.leftPanel.offsetHeight : DOM.leftPanel.offsetWidth;
       let percentage = currentSize / totalSize;
+      const stepRatio = cfg('RESIZE_STEP_RATIO', 0.04);
 
       if (e.key === 'ArrowLeft' || e.key === 'ArrowUp') {
         e.preventDefault();
-        percentage -= CONFIG.RESIZE_STEP_RATIO;
+        percentage -= stepRatio;
       } else if (e.key === 'ArrowRight' || e.key === 'ArrowDown') {
         e.preventDefault();
-        percentage += CONFIG.RESIZE_STEP_RATIO;
+        percentage += stepRatio;
       } else if (e.key === 'Home') {
         e.preventDefault();
         percentage = 0.50;
@@ -2195,10 +2350,17 @@
 
     let resizeTimer = null;
     window.addEventListener('resize', () => {
+      if (state.isResizing) {
+        updateCachedMetrics();
+      }
       clearTimeout(resizeTimer);
       resizeTimer = setTimeout(() => {
         const isNowMobile = isVerticalStack();
         syncResizerAriaOrientation();
+
+        if (state.isResizing) {
+          updateCachedMetrics();
+        }
 
         if (isNowMobile !== wasMobileBreakpoint) {
           resetSplitInlineStyles();
@@ -2210,10 +2372,10 @@
           DOM.panels.classList.add('view-mode-split');
           updateMobileViewButtons('split');
         }
-        if (window.innerWidth > CONFIG.TABLET_BREAKPOINT_PX) {
+        if (window.innerWidth > cfg('TABLET_BREAKPOINT_PX', 1024)) {
           closeAllZoomPopovers();
         }
-      }, CONFIG.RESIZE_DEBOUNCE_MS);
+      }, cfg('RESIZE_DEBOUNCE_MS', 100));
     });
   }
 
@@ -2232,9 +2394,9 @@
         e.preventDefault();
         wheelAccumulator += e.deltaY;
         clearTimeout(wheelResetTimer);
-        wheelResetTimer = setTimeout(() => { wheelAccumulator = 0; }, CONFIG.WHEEL_RESET_MS);
+        wheelResetTimer = setTimeout(() => { wheelAccumulator = 0; }, cfg('WHEEL_RESET_MS', 180));
 
-        if (Math.abs(wheelAccumulator) >= CONFIG.WHEEL_THRESHOLD) {
+        if (Math.abs(wheelAccumulator) >= cfg('WHEEL_THRESHOLD', 36)) {
           const delta = wheelAccumulator < 0 ? 1 : -1;
           wheelAccumulator = 0;
 
@@ -2275,7 +2437,7 @@
         pinchDeltaAccumulator += (currentDist - pinchStartDist);
         pinchStartDist = currentDist;
 
-        if (Math.abs(pinchDeltaAccumulator) >= CONFIG.PINCH_THRESHOLD) {
+        if (Math.abs(pinchDeltaAccumulator) >= cfg('PINCH_THRESHOLD', 20)) {
           const delta = pinchDeltaAccumulator > 0 ? 1 : -1;
           pinchDeltaAccumulator = 0;
           if (isPreview) changePreviewZoom(delta);
@@ -2337,6 +2499,17 @@
     }
     document.body.classList.toggle('preview-fullscreen-active', state.isPreviewFullscreen);
 
+    [DOM.leftPanel, DOM.resizer, DOM.topbar, DOM.statusbar, DOM.mobileViewNav].forEach((el) => {
+      setContainerInteractive(el, !state.isPreviewFullscreen);
+    });
+
+    if (state.isPreviewFullscreen && DOM.btnToggleFullscreen) {
+      const active = document.activeElement;
+      if (!active || (DOM.rightPanel && !DOM.rightPanel.contains(active))) {
+        DOM.btnToggleFullscreen.focus();
+      }
+    }
+
     if (DOM.btnToggleFullscreen) {
       DOM.btnToggleFullscreen.classList.toggle('is-active', state.isPreviewFullscreen);
       DOM.btnToggleFullscreen.setAttribute('aria-pressed', state.isPreviewFullscreen ? 'true' : 'false');
@@ -2367,6 +2540,7 @@
   // --- 11. Inicialización y Ciclo de Vida ---
 
   function refreshMoodleLintAfterLateMath() {
+    if (state.isSecurityBlocked || !isDOMPurifyAvailable()) return;
     if (state.currentMode !== 'moodle' || !DOM.editor || !DOM.previewInner) return;
     if (window.Linter && typeof window.Linter.inspectCriticalErrors === 'function') {
       const err = window.Linter.inspectCriticalErrors(DOM.editor.value || '', DOM.previewInner);
@@ -2381,9 +2555,13 @@
     state.missingLibsAtBoot.katex = true;
 
     let attempts = 0;
+    const maxAttempts = cfg('CDN_POLL_MAX_ATTEMPTS', 100);
+    const pollInterval = cfg('CDN_POLL_INTERVAL_MS', 25);
+
     state.katexPollTimer = setInterval(() => {
       attempts++;
-      if (typeof window.renderMathInElement === 'function') {
+      const katexReady = typeof window.renderMathInElement === 'function';
+      if (katexReady && !state.isSecurityBlocked && isDOMPurifyAvailable()) {
         clearInterval(state.katexPollTimer);
         state.katexPollTimer = null;
         state.missingLibsAtBoot.katex = false;
@@ -2391,14 +2569,35 @@
           renderMathExpressions();
           refreshMoodleLintAfterLateMath();
         }
-      } else if (attempts >= CONFIG.CDN_POLL_MAX_ATTEMPTS) {
+      } else if (attempts >= maxAttempts) {
         clearInterval(state.katexPollTimer);
         state.katexPollTimer = null;
+        if (!window.mermaid || typeof window.mermaid.render !== 'function') {
+          state.mermaidLoadTimedOut = true;
+          showMermaidUnavailableNotice();
+        }
       }
-    }, CONFIG.CDN_POLL_INTERVAL_MS);
+    }, pollInterval);
   }
 
   function reconcileLateExternalLibs() {
+    if (!isDOMPurifyAvailable()) {
+      state.isSecurityBlocked = true;
+      return;
+    }
+
+    if (state.isSecurityBlocked) {
+      state.isSecurityBlocked = false;
+      if (!state.isHubVisible) {
+        renderPreview();
+      }
+      return;
+    }
+
+    if (!window.mermaid || typeof window.mermaid.render !== 'function') {
+      state.mermaidLoadTimedOut = true;
+    }
+
     if (state.isHubVisible) return;
 
     if (state.missingLibsAtBoot.katex && typeof window.renderMathInElement === 'function') {
@@ -2410,9 +2609,15 @@
       state.missingLibsAtBoot.prism = false;
       highlightCodeBlocks();
     }
-    if (state.missingLibsAtBoot.mermaid && window.mermaid && state.currentMode === 'markdown') {
-      state.missingLibsAtBoot.mermaid = false;
-      renderMermaidDiagrams();
+    if (state.missingLibsAtBoot.mermaid && state.currentMode === 'markdown') {
+      if (window.mermaid && typeof window.mermaid.render === 'function') {
+        state.missingLibsAtBoot.mermaid = false;
+        state.mermaidLoadTimedOut = false;
+        renderMermaidDiagrams();
+      } else {
+        state.mermaidLoadTimedOut = true;
+        showMermaidUnavailableNotice();
+      }
     }
   }
 
@@ -2427,19 +2632,21 @@
     setupDragAndDropEvents();
     setupResizerEvents();
     setupZoomEvents();
+    setupGlobalModalAndKeyboardEvents();
     setupRickrollEasterEgg();
 
-    const savedTheme = SafeStorage.get(CONFIG.THEME_STORAGE_KEY);
+    const savedTheme = SafeStorage.get(cfg('THEME_STORAGE_KEY', 'suite_preview_theme'));
     applyTheme(savedTheme === 'dark', { persist: false });
 
     if (DOM.editor) DOM.editor.value = state.buffers[state.currentMode] || '';
     applyEditorFontSize(state.fontSize, { pulse: false });
     applyPreviewZoom(state.previewZoom, { pulse: false });
 
-    if (CONFIG.VERSION) {
+    const version = cfg('VERSION', '');
+    if (version) {
       document.querySelectorAll('.version-badge, .modal-footer-version').forEach((el) => {
-        el.textContent = `v${CONFIG.VERSION}`;
-        el.title = `v${CONFIG.VERSION}`;
+        el.textContent = `v${version}`;
+        el.title = `v${version}`;
       });
     }
 
@@ -2469,7 +2676,11 @@
     });
 
     pollDeferredKatexIfNeeded();
-    window.addEventListener('load', reconcileLateExternalLibs, { once: true });
+    if (document.readyState === 'complete') {
+      reconcileLateExternalLibs();
+    } else {
+      window.addEventListener('load', reconcileLateExternalLibs, { once: true });
+    }
   }
 
   window.addEventListener('error', (event) => {

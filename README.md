@@ -92,9 +92,13 @@ Una suite unificada diseñada tanto para desarrollo de contenidos de aulas virtu
    - **Protección de Contracciones:** Comillas simples o dobles precedidas por caracteres alfanuméricos (p. ej. *don't*, *l'arbre*) no activan auto-cierre indebido.
 8. **Aislamiento de Condiciones de Carrera:**
    - Limpieza atómica de temporizadores de *debounce* y grabación de historial al conmutar entre modos, impidiendo sobreescrituras accidentales de buffers.
-9. **Accesibilidad Universal (WCAG 2.1):**
-   - Tarjetas interactivas del Hub navegables y activables mediante teclado (<kbd>Tab</kbd> + <kbd>Enter</kbd> / <kbd>Espacio</kbd>).
-   - Anillos de enfoque `:focus-visible` calibrados en CSS.
+9. **Accesibilidad Universal (WCAG 2.1 AA):**
+   - Tarjetas interactivas del Hub, navegación principal (`#brand-title`), controles de vista y píldora de estado (`#status-pill`) con elementos `<button type="button">` nativos, regiones `aria-live`, `inert`/`aria-hidden` entre pantallas/modales y trampa de foco por teclado (<kbd>Tab</kbd> / <kbd>Esc</kbd>).
+   - Anillos de enfoque `:focus-visible` (incluido `#editor` y `<details><summary>`), soporte `@media (prefers-reduced-motion: reduce)` y contrastes verificados en tema claro, oscuro y `@media print`.
+10. **Seguridad Multicapa (CSP, SRI, Mermaid Strict y DOMPurify Fail-Closed):**
+    - Política CSP (`<meta http-equiv="Content-Security-Policy">`) sin `'unsafe-inline'` en `script-src`, con `base-uri`, `form-action 'none'` y hashes SRI `sha384` + `crossorigin="anonymous"` en todos los recursos externos de `cdn.jsdelivr.net`.
+    - `DOMPurify` operando en modo **Fail-Closed** (`renderPreview` y `compileToMoodleHtml` vía `DOMParser`), con `FORBID_TAGS` en modo Moodle y validación estricta de URLs/protocolos y referencias SVG internas (`#icon-*`).
+    - Diagramas Mermaid ejecutados bajo `securityLevel: 'strict'` (`htmlLabels: false`) con sanitización SVG posterior.
 
 ---
 
@@ -181,6 +185,7 @@ preview-suite/
 ├── index.html            # Estructura limpia HTML5
 ├── surprise.html         # Reproductor aislado para Easter Egg
 ├── .editorconfig         # Consistencia de formato (2 espacios, LF, UTF-8)
+├── .gitattributes        # Normalización automática de fin de línea LF
 ├── .gitignore            # Exclusión de temporales y notas privadas
 ├── .nojekyll             # Bypass de Jekyll para GitHub Pages
 ├── CHANGELOG.md          # Bitácora histórica según estándar Keep a Changelog
@@ -197,7 +202,7 @@ preview-suite/
 La suite está diseñada para funcionar inmediatamente sin requerir entornos Node.js ni compiladores:
 
 * **Método A (Doble Clic Directo):**  
-  Clona el repositorio o descarga el archivo ZIP, abre la carpeta y haz **doble clic en `index.html`** para ejecutarlo directamente en Google Chrome, Microsoft Edge, Mozilla Firefox o Safari a través del protocolo nativo `file:///`.
+  Clona el repositorio o descarga el archivo ZIP, abre la carpeta y haz **doble clic en `index.html`** para ejecutarlo directamente en Google Chrome, Microsoft Edge, Mozilla Firefox o Safari a través del protocolo nativo `file:///`. *(Nota: para el reproductor externo embebido de `surprise.html` se recomienda usar el Método B vía HTTP local en lugar de `file:///` para evitar restricciones de `Referer` del navegador).*
 * **Método B (Servidor Local con Python o VS Code):**  
   Para simular un entorno idéntico a producción:
   ```bash

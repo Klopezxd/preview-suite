@@ -25,8 +25,13 @@
   color: var(--snow, #FAFBFC);
   overflow: hidden;
   font-family: var(--font-sans, 'Montserrat', system-ui, -apple-system, sans-serif);
-  transition: opacity 0.18s ease, visibility 0.18s ease;
+  isolation: isolate;
+  transition: opacity 0.16s ease, visibility 0s linear 0.16s;
   box-sizing: border-box;
+}
+
+#hub-screen:not(.hidden):not([hidden]) {
+  transition: opacity 0.16s ease, visibility 0s linear 0s;
 }
 
 /* Capa de Cuadrícula Milimétrica Técnica (Blueprint Boreal con Difuminado Radial) */
@@ -59,6 +64,12 @@
   opacity: 0;
   visibility: hidden;
   pointer-events: none;
+}
+
+#hub-screen.hidden .hub-card,
+#hub-screen[hidden] .hub-card {
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
 }
 
 /* --- Encabezado del Hub --- */
@@ -196,6 +207,8 @@
 
 .hub-card-top {
   margin-bottom: 16px;
+  position: relative;
+  z-index: 2;
 }
 
 .hub-card-title-row {
@@ -304,7 +317,7 @@
 
 .hub-card-markdown:hover .hub-card-action,
 .hub-card-markdown .hub-card-trigger:focus-visible {
-  background: linear-gradient(135deg, var(--aurora-green, #00FF87) 0%, var(--violet-sky, #7B2FBE) 100%);
+  background: linear-gradient(135deg, #047857 0%, #5b21b6 100%);
   color: var(--snow, #FAFBFC);
   border-color: transparent;
   box-shadow: 0 4px 14px rgba(0, 255, 135, 0.3);

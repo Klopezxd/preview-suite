@@ -10,7 +10,21 @@
 
   const globalScope = typeof window !== 'undefined' ? window : globalThis;
   const MAX_SCAN_LINES = 25000;
+  const MAX_SCAN_CHARS = 500000;
+  const MIN_ERR_SNIPPET_LEN = 4;
   const TRACKED_TAGS = new Set(['table', 'pre', 'tr', 'td', 'th', 'div', 'a']);
+  const VOID_TAGS = new Set([
+    'area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input',
+    'link', 'meta', 'param', 'source', 'track', 'wbr'
+  ]);
+  const SVG_SELF_CLOSING_TAGS = new Set([
+    'path', 'circle', 'rect', 'line', 'polyline', 'polygon', 'ellipse',
+    'use', 'stop', 'animate', 'animatemotion', 'animatetransform', 'set',
+    'fecolormatrix', 'fecomposite', 'feflood', 'fegaussianblur', 'femerge',
+    'femergenode', 'feoffset'
+  ]);
+  const CLOSE_TAG_STICKY = /<\/([a-z][a-z0-9-]*)\s*>/iy;
+  const OPEN_TAG_STICKY = /<([a-z][a-z0-9-]*)(?=\s|\/|>|$)/iy;
   const TAG_LABELS = {
     table: 'Etiqueta <table> sin cerrar (rompe la estructura de la página)',
     pre: 'Etiqueta <pre> sin cerrar (contagia formato de código)',
@@ -20,6 +34,53 @@
     div: 'Etiqueta <div> sin cerrar (desestructura bloques)',
     a: 'Etiqueta <a> sin cerrar (propaga enlace al resto del texto)'
   };
+
+  /**
+   * Determina si un carácter en `str[index]` está precedido por un número impar de barras invertidas.
+   * @param {string} str
+   * @param {number} index
+   * @returns {boolean}
+   */
+  function isEscapedAt(str, index) {
+    let count = 0;
+    for (let i = index - 1; i >= 0 && str[i] === '\\'; i--) {
+      count += 1;
+    }
+    return count % 2 === 1;
+  }
+
+  /**
+   * Busca el cierre válido de una fórmula inline `$ ... $` en la misma línea.
+   * @param {string} line
+   * @param {number} openIdx
+   * @returns {number}
+   */
+  function findClosingInlineDollar(line, openIdx) {
+    if (openIdx + 1 >= line.length || /\s/.test(line[openIdx + 1]) || line[openIdx + 1] === '$') {
+      return -1;
+    }
+    let scan = openIdx + 1;
+    while (scan < line.length) {
+      const dollarIdx = line.indexOf('$', scan);
+      if (dollarIdx === -1) return -1;
+      if (isEscapedAt(line, dollarIdx)) {
+        scan = dollarIdx + 1;
+        continue;
+      }
+      if (line[dollarIdx + 1] === '$') {
+        return -1;
+      }
+      if (dollarIdx === openIdx + 1 || /\s/.test(line[dollarIdx - 1])) {
+        return -1;
+      }
+      const prefixSpan = line.slice(openIdx, dollarIdx + 1);
+      if (/^\$\d+(?:[.,]\d+)?-\$$/.test(prefixSpan) && /^\d/.test(line.slice(dollarIdx + 1))) {
+        return -1;
+      }
+      return dollarIdx;
+    }
+    return -1;
+  }
 
   /**
    * Inspecciona errores críticos y advertencias de contexto en código Moodle.
@@ -36,7 +97,7 @@
     try {
       const normalized = code.replace(/\r\n?/g, '\n');
       const lines = normalized.split('\n');
-      const wasTruncated = lines.length > MAX_SCAN_LINES;
+      let wasTruncated = lines.length > MAX_SCAN_LINES;
       const maxScanLines = Math.min(lines.length, MAX_SCAN_LINES);
 
       if (wasTruncated) {
@@ -61,16 +122,38 @@
 
       // Estado multi-línea del escáner
       let inComment = false;
+      let commentStartLine = null;
       let preDepth = 0;
       let codeDepth = 0;
       let inScript = false;
       let inStyle = false;
       let openTagState = null; // { tag: string, isClose: boolean, line: number, quote: string|null }
       let hasMathTokens = false;
+      let scannedChars = 0;
+      let effectiveScanLines = 0;
       const nonCodeLineFlags = new Array(maxScanLines).fill(false);
 
       for (let i = 0; i < maxScanLines; i++) {
-        const line = lines[i];
+        if (scannedChars >= MAX_SCAN_CHARS) {
+          if (!wasTruncated) {
+            wasTruncated = true;
+            warnings.push(`Documento truncado en inspección (límite de ${MAX_SCAN_CHARS} caracteres)`);
+          }
+          break;
+        }
+
+        let line = lines[i];
+        if (scannedChars + line.length > MAX_SCAN_CHARS) {
+          line = line.slice(0, MAX_SCAN_CHARS - scannedChars);
+          lines[i] = line;
+          if (!wasTruncated) {
+            wasTruncated = true;
+            warnings.push(`Documento truncado en inspección (límite de ${MAX_SCAN_CHARS} caracteres)`);
+          }
+        }
+        scannedChars += line.length + 1;
+        effectiveScanLines = i + 1;
+
         const lineNum = i + 1;
         const inProtectedRaw = inComment || preDepth > 0 || codeDepth > 0 || inScript || inStyle;
         nonCodeLineFlags[i] = !inProtectedRaw;
@@ -96,6 +179,10 @@
               break;
             }
             inComment = false;
+            commentStartLine = null;
+            if (preDepth === 0 && codeDepth === 0 && !inScript && !inStyle) {
+              nonCodeLineFlags[i] = true;
+            }
             j = closeIdx + 3;
             continue;
           }
@@ -115,10 +202,11 @@
               continue;
             }
             if (ch === '>') {
-              const isSelfClosing = j > 0 && line[j - 1] === '/';
               const tName = openTagState.tag;
               const startLine = openTagState.line;
               const isClose = openTagState.isClose;
+              const isSelfClosing = j > 0 && line[j - 1] === '/' &&
+                (VOID_TAGS.has(tName) || SVG_SELF_CLOSING_TAGS.has(tName));
               openTagState = null;
 
               if (isClose) {
@@ -126,6 +214,9 @@
                 if (tName === 'code') codeDepth = Math.max(0, codeDepth - 1);
                 if (tName === 'script') inScript = false;
                 if (tName === 'style') inStyle = false;
+                if (!inComment && preDepth === 0 && codeDepth === 0 && !inScript && !inStyle) {
+                  nonCodeLineFlags[i] = true;
+                }
 
                 if (TRACKED_TAGS.has(tName)) {
                   const stack = stacks[tName];
@@ -140,13 +231,20 @@
                   }
                 }
               } else if (!isSelfClosing) {
+                const wasProtectedBeforeTag = inScript || inStyle || preDepth > 0 || codeDepth > 0;
                 if (tName === 'pre') preDepth += 1;
                 if (tName === 'code') codeDepth += 1;
                 if (tName === 'script') inScript = true;
                 if (tName === 'style') inStyle = true;
 
-                if (TRACKED_TAGS.has(tName) && !(preDepth > (tName === 'pre' ? 1 : 0) || codeDepth > (tName === 'code' ? 1 : 0))) {
-                  stacks[tName].push(startLine);
+                if (TRACKED_TAGS.has(tName)) {
+                  if (tName === 'pre') {
+                    if (!inScript && !inStyle && codeDepth === 0) {
+                      stacks.pre.push(startLine);
+                    }
+                  } else if (!wasProtectedBeforeTag) {
+                    stacks[tName].push(startLine);
+                  }
                 }
               }
 
@@ -157,28 +255,43 @@
             continue;
           }
 
-          // Comentario HTML
-          if (!inScript && !inStyle && preDepth === 0 && codeDepth === 0 && line.startsWith('<!--', j)) {
+          const inActiveMath = openInlineMath.length > 0 || openDisplayMath.length > 0 || openDollarDisplayLine !== null;
+
+          // Comentario HTML (incluye cierres abruptos HTML5 <!--> y <!--->)
+          if (!inScript && !inStyle && preDepth === 0 && codeDepth === 0 && !inActiveMath && line.startsWith('<!--', j)) {
+            if (line.startsWith('<!-->', j)) {
+              j += 5;
+              continue;
+            }
+            if (line.startsWith('<!--->', j)) {
+              j += 6;
+              continue;
+            }
             inComment = true;
+            commentStartLine = lineNum;
             j += 4;
             continue;
           }
 
-          // Etiqueta HTML (apertura o cierre)
-          if (line[j] === '<') {
-            const closeTagMatch = line.slice(j).match(/^<\/([a-z][a-z0-9-]*)\s*>/i);
+          // Etiqueta HTML (apertura o cierre) solo fuera de expresiones LaTeX activas
+          if (line[j] === '<' && !inActiveMath) {
+            CLOSE_TAG_STICKY.lastIndex = j;
+            const closeTagMatch = CLOSE_TAG_STICKY.exec(line);
             if (closeTagMatch) {
               const tName = closeTagMatch[1].toLowerCase();
               const insideCodeOrScript = (inScript && tName !== 'script') ||
                 (inStyle && tName !== 'style') ||
                 (preDepth > 0 && tName !== 'pre' && tName !== 'code') ||
-                (codeDepth > 0 && tName !== 'code' && tName !== 'pre');
+                (codeDepth > 0 && tName !== 'code' && !(preDepth > 0 && tName === 'pre'));
 
               if (!insideCodeOrScript) {
                 if (tName === 'pre') preDepth = Math.max(0, preDepth - 1);
                 if (tName === 'code') codeDepth = Math.max(0, codeDepth - 1);
                 if (tName === 'script') inScript = false;
                 if (tName === 'style') inStyle = false;
+                if (!inComment && preDepth === 0 && codeDepth === 0 && !inScript && !inStyle) {
+                  nonCodeLineFlags[i] = true;
+                }
 
                 if (TRACKED_TAGS.has(tName)) {
                   const stack = stacks[tName];
@@ -197,10 +310,13 @@
               continue;
             }
 
-            const openTagMatch = line.slice(j).match(/^<([a-z][a-z0-9-]*)(?=\s|\/|>|$)/i);
+            OPEN_TAG_STICKY.lastIndex = j;
+            const openTagMatch = OPEN_TAG_STICKY.exec(line);
             if (openTagMatch) {
               const tName = openTagMatch[1].toLowerCase();
-              const insideProtected = inScript || inStyle || (preDepth > 0 && tName !== 'code' && tName !== 'pre') || codeDepth > 0;
+              const insideProtected = inScript || inStyle ||
+                (preDepth > 0 && tName !== 'code' && tName !== 'pre') ||
+                (codeDepth > 0 && tName !== 'code');
               if (!insideProtected) {
                 openTagState = { tag: tName, isClose: false, line: lineNum, quote: null };
                 j += openTagMatch[0].length;
@@ -260,21 +376,35 @@
                   j += bs + 1;
                   continue;
                 }
+                if (nextChar === '$') {
+                  j += bs + 1;
+                  continue;
+                }
               }
               // Paridad par (ej. \\[1em] o \\(x)): avanzar solo las barras invertidas
               j += bs;
               continue;
             }
 
-            if (line[j] === '$' && line[j + 1] === '$') {
-              hasMathTokens = true;
-              if (openDollarDisplayLine === null) {
-                openDollarDisplayLine = lineNum;
-              } else {
-                openDollarDisplayLine = null;
+            if (line[j] === '$' && !isEscapedAt(line, j)) {
+              if (line[j + 1] === '$') {
+                hasMathTokens = true;
+                if (openDollarDisplayLine === null) {
+                  openDollarDisplayLine = lineNum;
+                } else {
+                  openDollarDisplayLine = null;
+                }
+                j += 2;
+                continue;
               }
-              j += 2;
-              continue;
+              if (!inActiveMath) {
+                const inlineEnd = findClosingInlineDollar(line, j);
+                if (inlineEnd !== -1) {
+                  hasMathTokens = true;
+                  j = inlineEnd + 1;
+                  continue;
+                }
+              }
             }
           }
 
@@ -286,6 +416,17 @@
       if (orphanCloser) return { error: orphanCloser, warnings };
 
       if (!wasTruncated) {
+        if (inComment && commentStartLine !== null) {
+          return {
+            error: {
+              line: commentStartLine,
+              type: 'HTML',
+              message: 'Comentario HTML <!-- sin cerrar (falta -->)'
+            },
+            warnings
+          };
+        }
+
         if (openTagState && TRACKED_TAGS.has(openTagState.tag)) {
           return {
             error: {
@@ -363,8 +504,8 @@
             const errSnippet = firstNonEmptyLine.trim().slice(0, 20);
 
             let foundSpecific = false;
-            if (errSnippet) {
-              for (let i = 0; i < maxScanLines; i++) {
+            if (errSnippet.length >= MIN_ERR_SNIPPET_LEN) {
+              for (let i = 0; i < effectiveScanLines; i++) {
                 if (nonCodeLineFlags[i] && lines[i].includes(errSnippet)) {
                   matchedLine = i + 1;
                   foundSpecific = true;
@@ -373,8 +514,8 @@
               }
             }
             if (!foundSpecific) {
-              for (let i = 0; i < maxScanLines; i++) {
-                if (nonCodeLineFlags[i] && /\\(?:\[|\()|\$\$|\\frac|\\sqrt|\\int|\\sum/.test(lines[i])) {
+              for (let i = 0; i < effectiveScanLines; i++) {
+                if (nonCodeLineFlags[i] && /\\(?:\[|\()|\$\$|\\frac|\\sqrt|\\int|\\sum|\$(?!\s)[^$\n]+\$/.test(lines[i])) {
                   matchedLine = i + 1;
                   break;
                 }

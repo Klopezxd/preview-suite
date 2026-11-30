@@ -3,6 +3,19 @@
 Todos los cambios notables de este proyecto se documentan en este archivo.  
 El formato está basado en [Keep a Changelog](https://keepachangelog.com/es-ES/1.0.0/) y este proyecto se adhiere a [Semantic Versioning (SemVer 2.0.0)](https://semver.org/lang/es/).
 
+## [Unreleased]
+
+### Seguridad
+- **Política CSP y Subresource Integrity (SRI):** Añadidas cabeceras `<meta http-equiv="Content-Security-Policy">` en `index.html` y `surprise.html` (sin `'unsafe-inline'` en `script-src`, con `base-uri` y `form-action 'none'`), versión fijada de `mermaid@10.9.8` y hashes `sha384` + `crossorigin="anonymous"` en todos los recursos CDN.
+- **Sanitización Fail-Closed y Mermaid Strict:** Configurado `mermaid` con `securityLevel: 'strict'` y `htmlLabels: false` + sanitización SVG posterior con `DOMPurify`; modo Fail-Closed ante ausencia de `DOMPurify` en `renderPreview`, `parseMarkdown` y `compileToMoodleHtml` (usando `DOMParser` en lugar de `innerHTML`), `FORBID_TAGS` en modo Moodle, escape seguro en `renderCodeBlock` (`langClass`) y `escapeMathForHtml`, y lista blanca de protocolos en enlaces e imágenes (`sanitizeUrl`).
+- **Aislamiento en `surprise.html` y enlaces externos:** Añadido `sandbox` y `allow` acotado en `<iframe>`, y `noopener,noreferrer` en `window.open`.
+
+### Corregido y Mejorado
+- **Parser Markdown y `htmlToMarkdown` (`js/markdown.js`):** Eliminado riesgo ReDoS $O(N^2)$ en `fallbackNativeParse` mediante parseo lineal; corregidas notas al pie tras proteger LaTeX (`Object.create(null)`, CRLF, continuaciones multipárrafo e IDs únicos), `customRenderer.table` con `<thead>`/`<tbody>`, listas de tareas con sublistas, soporte CRLF en `~~~`, cercas de 4+ backticks con nonces únicos y preservación de `<style>` seguro en SVGs exportados a Moodle.
+- **Linter Heurístico (`js/linter.js`):** Reescrito con escáner secuencial intra-línea con contexto de comentarios HTML (`<!---->`/EOF), `<pre>`/`<code>` simétricos, expresiones LaTeX (`\\[1em]`, `\( a<b \)`, `$$` sin cerrar), `isSelfClosing` limitado a elementos vacíos HTML5/SVG y localización precisa de `.katex-error`.
+- **Núcleo, Historial y Rendimiento (`js/app.js`, `js/config.js`):** Congelado recursivo de `window.APP_CONFIG` (incluido `CLOSING_DELIMITERS` inmutable), `flushPendingHistory()` inmediato en Undo, limpieza de `.line-err` al cambiar de modo, sincronización tipográfica inicial (`#editor` y `#line-numbers`), zoom vía `--preview-font-size`, conteo de métricas en $O(1)$ de memoria, corrección de `Shift+Tab` al inicio del documento, `resizer` resiliente entre breakpoints y prevención de condiciones de carrera en Mermaid y botón Copiar.
+- **Accesibilidad, Impresión Oscura y CSS (`index.html`, `css/styles.css`, `css/hub.css`):** Aislamiento `inert`/`aria-hidden` entre Hub, Workspace, modales (con focus trap) y pantalla completa; controles semánticos `<button type="button">` con estados ARIA dinámicos (`#status-pill`, `#status-live`, `#btn-switch-mode`), `:focus-visible` en `#editor` y `<details><summary>`, `@media print` legible bajo `body.theme-dark`, contrastes WCAG 2.1 AA calibrados, `@media (prefers-reduced-motion: reduce)` y normalización `LF` con `.gitattributes`.
+
 ## [3.2.5] - 2026-11-04
 
 ### Corregido

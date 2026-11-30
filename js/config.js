@@ -227,6 +227,18 @@ print(f"Raíz calculada: {raiz:.6f} en {iteraciones} iteraciones")
   function deepFreeze(obj) {
     if (obj === null || typeof obj !== 'object') return obj;
     if (obj instanceof Set || obj instanceof Map) {
+      const typeName = obj instanceof Set ? 'Set' : 'Map';
+      const mutatorMethods = obj instanceof Set ? ['add', 'delete', 'clear'] : ['set', 'delete', 'clear'];
+      mutatorMethods.forEach((method) => {
+        Object.defineProperty(obj, method, {
+          value: () => {
+            throw new TypeError(`Cannot mutate frozen ${typeName}`);
+          },
+          writable: false,
+          configurable: false,
+          enumerable: false
+        });
+      });
       return Object.freeze(obj);
     }
     Object.getOwnPropertyNames(obj).forEach((prop) => {
